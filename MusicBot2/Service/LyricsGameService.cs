@@ -141,16 +141,35 @@ namespace MusicBot2.Service
         // ── 啟動 seed（只跑一次） ─────────────────────────────────────
         public async Task SeedArtistPoolsAsync()
         {
-            if (!_useRedis) return;
-            if (await _redisDb.KeyExistsAsync(RedisSeedKey)) return;
+            Console.WriteLine($"[LyricsGame] SeedArtistPoolsAsync 開始, _useRedis={_useRedis}");
+            if (!_useRedis)
+            {
+                Console.WriteLine("[LyricsGame] Redis 未連接，跳過 seed");
+                return;
+            }
+
+            bool exists = await _redisDb.KeyExistsAsync(RedisSeedKey);
+            Console.WriteLine($"[LyricsGame] Seed key '{RedisSeedKey}' 存在: {exists}");
+            if (exists) return;
 
             foreach (var (lang, artists) in DefaultArtistPools)
+            {
                 await _redisDb.StringSetAsync(
                     RedisArtistKeyPrefix + lang,
                     JsonConvert.SerializeObject(artists));
+                Console.WriteLine($"[LyricsGame] 已寫入 {lang}: {artists.Length} 位歌手");
+            }
 
             await _redisDb.StringSetAsync(RedisSeedKey, "1");
-            Console.WriteLine($"[LyricsGame] 歌手清單已 seed 至 Redis");
+            Console.WriteLine("[LyricsGame] 歌手清單 seed 完成");
+        }
+
+        // 強制重新 seed（用於 seed key 已存在但資料不完整的情況）
+        public async Task ForceSeedArtistPoolsAsync()
+        {
+            if (!_useRedis) { Console.WriteLine("[LyricsGame] Redis 未連接"); return; }
+            await _redisDb.KeyDeleteAsync(RedisSeedKey);
+            await SeedArtistPoolsAsync();
         }
 
         // 取得某語言的歌手清單（Redis → 內建 fallback）
