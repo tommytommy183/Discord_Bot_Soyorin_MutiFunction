@@ -175,7 +175,7 @@ public class Program
                 )
             .AddSingleton<LyrisService>()
             .AddSingleton<LyricsDisplayService>()
-            .AddSingleton<LyricsGameService>(sp => new LyricsGameService(sp.GetRequiredService<IConfiguration>()))
+            .AddSingleton<LyricsGameService>(sp => new LyricsGameService(configer))
             .AddSingleton<FishAudioService>(sp =>
                 new FishAudioService(fishAudioApiKey))
             .AddSingleton<GroqWhisperService>(sp =>
