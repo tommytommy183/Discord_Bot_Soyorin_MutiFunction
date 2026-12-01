@@ -209,18 +209,12 @@ namespace MusicBot2.Service
         public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareGameAsync(
             ulong channelId, string lang, string difficulty = "normal")
         {
-            List<ArtistEntry> pool;
-            if (lang == "random")
-            {
-                var all = new List<ArtistEntry>();
-                foreach (var l in DefaultArtistPools.Keys)
-                    all.AddRange(await GetArtistListAsync(l));
-                pool = all;
-            }
-            else
-            {
-                pool = await GetArtistListAsync(lang);
-            }
+            // random：先隨機選一個語言，再從該語言選歌手，歌詞偏好才能正確套用
+            var effectiveLang = lang == "random"
+                ? DefaultArtistPools.Keys.ElementAt(new Random().Next(DefaultArtistPools.Count))
+                : lang;
+
+            var pool = await GetArtistListAsync(effectiveLang);
 
             var rng = new Random();
             var shuffled = pool.OrderBy(_ => rng.Next()).Take(5).ToList();
@@ -232,7 +226,7 @@ namespace MusicBot2.Service
 
                 foreach (var title in songs.OrderBy(_ => rng.Next()))
                 {
-                    var lyrics = await FetchLyricsAsync(artist.Lfm, title);
+                    var lyrics = await FetchLyricsAsync(artist.Lfm, title, effectiveLang);
                     if (string.IsNullOrWhiteSpace(lyrics)) continue;
 
                     var lines = lyrics
@@ -381,7 +375,7 @@ namespace MusicBot2.Service
         }
 
         // ── lrclib.net ───────────────────────────────────────────────
-        private async Task<string> FetchLyricsAsync(string artist, string title)
+        private async Task<string> FetchLyricsAsync(string artist, string title, string lang = "")
         {
             try
             {
@@ -389,9 +383,23 @@ namespace MusicBot2.Service
                           $"?artist_name={Uri.EscapeDataString(artist)}" +
                           $"&track_name={Uri.EscapeDataString(title)}";
                 var json = await _http.GetStringAsync(url);
-                var results = JArray.Parse(json);
+                var candidates = JArray.Parse(json).Take(8).ToList();
 
-                foreach (var r in results.Take(5))
+                // 依語言排序：jpop/mandarin 優先選含 CJK 字符的歌詞，english 優先選無 CJK
+                bool preferCjk = lang == "jpop" || lang == "mandarin";
+                bool preferLatin = lang == "english";
+                candidates = candidates
+                    .OrderByDescending(r =>
+                    {
+                        var text = r["plainLyrics"]?.ToString() ?? r["syncedLyrics"]?.ToString() ?? "";
+                        bool hasCjk = text.Any(c => c >= 0x3040 && c <= 0x9FFF);
+                        if (preferCjk) return hasCjk ? 1 : 0;
+                        if (preferLatin) return hasCjk ? 0 : 1;
+                        return 0;
+                    })
+                    .ToList();
+
+                foreach (var r in candidates)
                 {
                     var plain = r["plainLyrics"]?.ToString();
                     if (!string.IsNullOrWhiteSpace(plain)) return plain;
