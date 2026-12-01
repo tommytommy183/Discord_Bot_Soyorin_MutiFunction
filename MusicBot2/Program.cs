@@ -1795,12 +1795,15 @@ public class Program
                     var (emb, comp2, err) = await lgSvc.PrepareGameAsync(channelId, lang, difficulty);
                     if (err != null)
                     {
-                        await component.Message.ModifyAsync(m => { m.Content = $"❌ {err}"; m.Components = new ComponentBuilder().Build(); });
+                        await component.FollowupAsync($"❌ {err}", ephemeral: true);
                     }
                     else
                     {
-                        await component.Message.ModifyAsync(m => { m.Embed = emb; m.Components = comp2?.Build(); });
-                        lgSvc.StartTimer(channelId, component.Message.Id, component.Channel);
+                        // 移除舊訊息的按鈕，保留 embed 讓大家看到之前的猜題記錄
+                        await component.Message.ModifyAsync(m => { m.Components = new ComponentBuilder().Build(); });
+                        // 發新訊息作為下一題
+                        var newMsg = await component.FollowupAsync(embed: emb, components: comp2?.Build());
+                        lgSvc.StartTimer(channelId, newMsg.Id, component.Channel);
                     }
                 }
                 else if (cid.StartsWith("lyricsgame_end_"))
