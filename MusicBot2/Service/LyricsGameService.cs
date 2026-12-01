@@ -230,11 +230,11 @@ namespace MusicBot2.Service
             var langTagList = LangTags.GetValueOrDefault(lang, LangTags["random"]);
             var eraTagList = EraTags.GetValueOrDefault(era, Array.Empty<string>());
 
-            // 語言 tag 前 200 首（2 頁 × 100）
+            // 語言 tag 前 100 首（1 頁 × 100）
             var langSongs = new List<(string, string)>();
             foreach (var tag in langTagList)
             {
-                for (int page = 1; page <= 2; page++)
+                for (int page = 1; page <= 1; page++)
                 {
                     var fetched = await FetchLastFmTopTracksAsync(tag, page);
                     langSongs.AddRange(fetched);
@@ -250,11 +250,11 @@ namespace MusicBot2.Service
             }
             else
             {
-                // 年代 tag 前 200 首，取 key set 做交集
+                // 年代 tag 前 100 首，取 key set 做交集
                 var eraSet = new HashSet<string>();
                 foreach (var tag in eraTagList)
                 {
-                    for (int page = 1; page <= 2; page++)
+                    for (int page = 1; page <= 1; page++)
                     {
                         var fetched = await FetchLastFmTopTracksAsync(tag, page);
                         foreach (var (a, t) in fetched)
