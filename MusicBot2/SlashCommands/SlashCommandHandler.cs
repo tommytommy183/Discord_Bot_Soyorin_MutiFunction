@@ -617,12 +617,9 @@ namespace MusicBot2.SlahCommands
         #region 殘酷二選一
         [SlashCommand("猜歌詞", "根據歌詞片段猜歌名的遊戲，每頻道限一局")]
         public async Task LyricsGameAsync(
-            [Choice("English", "english"), Choice("日文 J-pop", "jpop"), Choice("日文 動漫歌", "anime"),
+            [Choice("English", "english"), Choice("日文", "jpop"),
              Choice("國語", "mandarin"), Choice("隨機", "random")]
-            [Summary("語言類型", "歌曲語言 / 類型")] string lang = "random",
-            [Choice("1960年～1980年", "1960_1980"), Choice("1980年～2000年", "1980_2000"),
-             Choice("2000年～2020年", "2000_2020"), Choice("2020年至今", "2020_now"), Choice("隨機", "random")]
-            [Summary("時代", "歌曲年代")] string era = "random")
+            [Summary("語言類型", "歌曲語言")] string lang = "random")
         {
             await DeferAsync();
             var channelId = Context.Channel.Id;
@@ -633,7 +630,7 @@ namespace MusicBot2.SlahCommands
                 return;
             }
 
-            var (embed, comp, error) = await _lyricsGameService.PrepareGameAsync(channelId, lang, era);
+            var (embed, comp, error) = await _lyricsGameService.PrepareGameAsync(channelId, lang);
             if (error != null)
             {
                 await FollowupAsync($"❌ {error}", ephemeral: true);

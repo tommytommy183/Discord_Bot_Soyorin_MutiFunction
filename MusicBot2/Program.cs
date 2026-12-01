@@ -1786,15 +1786,12 @@ public class Program
                 }
                 else if (cid.StartsWith("lyricsgame_next_"))
                 {
-                    // lyricsgame_next_{channelId}_{lang}_{era}
+                    // lyricsgame_next_{channelId}_{lang}
                     var raw = cid["lyricsgame_next_".Length..];
-                    var firstUs = raw.IndexOf('_');
-                    var channelId = ulong.Parse(raw[..firstUs]);
-                    var rest = raw[(firstUs + 1)..];
-                    var lastUs = rest.LastIndexOf('_');
-                    var lang = rest[..lastUs];
-                    var era = rest[(lastUs + 1)..];
-                    var (emb, comp2, err) = await lgSvc.PrepareGameAsync(channelId, lang, era);
+                    var lastUs = raw.LastIndexOf('_');
+                    var channelId = ulong.Parse(raw[..lastUs]);
+                    var lang = raw[(lastUs + 1)..];
+                    var (emb, comp2, err) = await lgSvc.PrepareGameAsync(channelId, lang);
                     if (err != null)
                     {
                         await component.Message.ModifyAsync(m => { m.Content = $"❌ {err}"; m.Components = new ComponentBuilder().Build(); });
@@ -2275,6 +2272,13 @@ public class Program
         // 防止重連時重複執行（AddModuleAsync 重複呼叫會拋 ArgumentException）
         if (_clientReadyExecuted) return;
         _clientReadyExecuted = true;
+
+        // 猜歌詞遊戲：seed 歌手清單到 Redis（只跑一次）
+        _ = Task.Run(async () =>
+        {
+            try { await _services.GetRequiredService<LyricsGameService>().SeedArtistPoolsAsync(); }
+            catch (Exception ex) { Console.WriteLine($"[LyricsGame] Seed 失敗: {ex.Message}"); }
+        });
 
         // 註冊 Slash Commands
         await _interactionService.AddModuleAsync<MusicBot2.SlahCommands.SlashCommandHandler>(_services);

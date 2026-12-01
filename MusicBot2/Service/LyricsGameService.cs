@@ -1,8 +1,9 @@
 using Discord;
 using Discord.WebSocket;
 using Microsoft.Extensions.Configuration;
-using MusicBot2.Helpers;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using StackExchange.Redis;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -18,102 +19,233 @@ namespace MusicBot2.Service
     {
         private readonly HttpClient _http;
         private readonly string _lastFmKey;
+        private readonly IDatabase _redisDb;
+        private readonly bool _useRedis;
 
-        // 歌曲池快取：key = "lang|era"，24 小時有效
-        private readonly Dictionary<string, (List<(string artist, string title)> songs, DateTime cachedAt)> _songCache = new();
-
-        // 當前遊戲：key = channelId
         private readonly Dictionary<ulong, LyricsGameState> _activeGames = new();
 
-        // Last.fm tag 對應表
-        // 語言 tag：用 "top 40" / "chart" 確保是主流熱門曲目
-        private static readonly Dictionary<string, string[]> LangTags = new()
+        // Redis key 格式：lyricsgame:artists:{lang}
+        // 值：JSON array of ArtistEntry → [{"display":"周杰倫","lfm":"Jay Chou"}, ...]
+        private const string RedisArtistKeyPrefix = "lyricsgame:artists:";
+        private const string RedisSeedKey = "lyricsgame:artists:seeded:v1";
+
+        // 預設歌手清單，僅用於首次 seed。之後改從 Redis 讀取。
+        private static readonly Dictionary<string, ArtistEntry[]> DefaultArtistPools = new()
         {
-            ["english"]  = new[] { "top 40", "pop" },
-            ["jpop"]     = new[] { "j-pop" },
-            ["anime"]    = new[] { "anime" },
-            ["mandarin"] = new[] { "mandopop" },
-            ["random"]   = new[] { "top 40", "worldwide" },
+            ["english"] = new[]
+            {
+                new ArtistEntry("The Beatles",      "The Beatles"),
+                new ArtistEntry("Michael Jackson",  "Michael Jackson"),
+                new ArtistEntry("Taylor Swift",     "Taylor Swift"),
+                new ArtistEntry("Ed Sheeran",       "Ed Sheeran"),
+                new ArtistEntry("Adele",            "Adele"),
+                new ArtistEntry("Coldplay",         "Coldplay"),
+                new ArtistEntry("Queen",            "Queen"),
+                new ArtistEntry("Beyoncé",          "Beyoncé"),
+                new ArtistEntry("Eminem",           "Eminem"),
+                new ArtistEntry("Bruno Mars",       "Bruno Mars"),
+                new ArtistEntry("Lady Gaga",        "Lady Gaga"),
+                new ArtistEntry("Maroon 5",         "Maroon 5"),
+                new ArtistEntry("Justin Bieber",    "Justin Bieber"),
+                new ArtistEntry("Imagine Dragons",  "Imagine Dragons"),
+                new ArtistEntry("Billie Eilish",    "Billie Eilish"),
+                new ArtistEntry("The Weeknd",       "The Weeknd"),
+                new ArtistEntry("Rihanna",          "Rihanna"),
+                new ArtistEntry("Whitney Houston",  "Whitney Houston"),
+                new ArtistEntry("Eagles",           "Eagles"),
+                new ArtistEntry("ABBA",             "ABBA"),
+                new ArtistEntry("Fleetwood Mac",    "Fleetwood Mac"),
+                new ArtistEntry("Bon Jovi",         "Bon Jovi"),
+                new ArtistEntry("Guns N' Roses",    "Guns N' Roses"),
+                new ArtistEntry("Nirvana",          "Nirvana"),
+                new ArtistEntry("U2",               "U2"),
+                new ArtistEntry("Oasis",            "Oasis"),
+                new ArtistEntry("Backstreet Boys",  "Backstreet Boys"),
+                new ArtistEntry("Madonna",          "Madonna"),
+                new ArtistEntry("Post Malone",      "Post Malone"),
+                new ArtistEntry("Katy Perry",       "Katy Perry"),
+                new ArtistEntry("OneRepublic",      "OneRepublic"),
+                new ArtistEntry("Drake",            "Drake"),
+                new ArtistEntry("Olivia Rodrigo",   "Olivia Rodrigo"),
+                new ArtistEntry("Harry Styles",     "Harry Styles"),
+                new ArtistEntry("Sam Smith",        "Sam Smith"),
+            },
+            ["jpop"] = new[]
+            {
+                new ArtistEntry("米津玄師",           "Kenshi Yonezu"),
+                new ArtistEntry("YOASOBI",           "YOASOBI"),
+                new ArtistEntry("King Gnu",          "King Gnu"),
+                new ArtistEntry("Official髭男dism",  "Official HIGE DANdism"),
+                new ArtistEntry("Ado",               "Ado"),
+                new ArtistEntry("Mrs. GREEN APPLE",  "Mrs. GREEN APPLE"),
+                new ArtistEntry("LiSA",              "LiSA"),
+                new ArtistEntry("ONE OK ROCK",       "ONE OK ROCK"),
+                new ArtistEntry("Mr.Children",       "Mr.Children"),
+                new ArtistEntry("宇多田ヒカル",        "Hikaru Utada"),
+                new ArtistEntry("Perfume",           "Perfume"),
+                new ArtistEntry("RADWIMPS",          "RADWIMPS"),
+                new ArtistEntry("あいみょん",          "Aimyon"),
+                new ArtistEntry("藤井風",             "Fujii Kaze"),
+                new ArtistEntry("星野源",             "Gen Hoshino"),
+                new ArtistEntry("Creepy Nuts",       "Creepy Nuts"),
+                new ArtistEntry("B'z",               "B'z"),
+                new ArtistEntry("安室奈美恵",         "Namie Amuro"),
+                new ArtistEntry("ZARD",              "ZARD"),
+                new ArtistEntry("スピッツ",            "Spitz"),
+                new ArtistEntry("BUMP OF CHICKEN",   "BUMP OF CHICKEN"),
+                new ArtistEntry("嵐",                "Arashi"),
+                new ArtistEntry("Dreams Come True",  "Dreams Come True"),
+                new ArtistEntry("サザンオールスターズ",  "Southern All Stars"),
+                new ArtistEntry("back number",       "back number"),
+                new ArtistEntry("緑黄色社会",          "Ryokuoushoku Shakai"),
+                new ArtistEntry("ずっと真夜中でいいのに。", "Zutomayo"),
+            },
+            ["mandarin"] = new[]
+            {
+                new ArtistEntry("周杰倫",    "Jay Chou"),
+                new ArtistEntry("五月天",    "Mayday"),
+                new ArtistEntry("鄧紫棋",    "G.E.M."),
+                new ArtistEntry("林俊傑",    "JJ Lin"),
+                new ArtistEntry("孫燕姿",    "Stefanie Sun"),
+                new ArtistEntry("蔡依林",    "Jolin Tsai"),
+                new ArtistEntry("王菲",     "Faye Wong"),
+                new ArtistEntry("張學友",    "Jacky Cheung"),
+                new ArtistEntry("劉德華",    "Andy Lau"),
+                new ArtistEntry("周興哲",    "Eric Chou"),
+                new ArtistEntry("盧廣仲",    "Crowd Lu"),
+                new ArtistEntry("梁靜茹",    "Fish Leong"),
+                new ArtistEntry("陳奕迅",    "Eason Chan"),
+                new ArtistEntry("鄧麗君",    "Teresa Teng"),
+                new ArtistEntry("那英",     "Na Ying"),
+                new ArtistEntry("告五人",    "Accusefive"),
+                new ArtistEntry("草東沒有派對", "No Party for Cao Dong"),
+                new ArtistEntry("羅大佑",    "Lo Ta-yu"),
+                new ArtistEntry("伍佰",     "Wu Bai"),
+                new ArtistEntry("光良",     "Michael Wong"),
+            },
         };
 
-        // 年代 tag：每跨度 20 年
-        private static readonly Dictionary<string, string[]> EraTags = new()
-        {
-            ["1960_1980"] = new[] { "60s", "70s" },
-            ["1980_2000"] = new[] { "80s", "90s" },
-            ["2000_2020"] = new[] { "2000s", "2010s" },
-            ["2020_now"]  = new[] { "2020s" },
-            ["random"]    = Array.Empty<string>(),
-        };
-
-        public LyricsGameService(IConfiguration config)
+        public LyricsGameService(IConfiguration config, ConnectionMultiplexer redisConn = null)
         {
             _http = new HttpClient();
             _http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "DiscordBot-Soyo/1.0");
             _lastFmKey = config["LastFm:ApiKey"] ?? "";
+
+            if (redisConn != null)
+            {
+                try { _redisDb = redisConn.GetDatabase(); _useRedis = true; }
+                catch { _useRedis = false; }
+            }
+        }
+
+        // ── 啟動 seed（只跑一次） ─────────────────────────────────────
+        public async Task SeedArtistPoolsAsync()
+        {
+            if (!_useRedis) return;
+            if (await _redisDb.KeyExistsAsync(RedisSeedKey)) return;
+
+            foreach (var (lang, artists) in DefaultArtistPools)
+                await _redisDb.StringSetAsync(
+                    RedisArtistKeyPrefix + lang,
+                    JsonConvert.SerializeObject(artists));
+
+            await _redisDb.StringSetAsync(RedisSeedKey, "1");
+            Console.WriteLine($"[LyricsGame] 歌手清單已 seed 至 Redis");
+        }
+
+        // 取得某語言的歌手清單（Redis → 內建 fallback）
+        public async Task<List<ArtistEntry>> GetArtistListAsync(string lang)
+        {
+            if (_useRedis)
+            {
+                try
+                {
+                    var val = await _redisDb.StringGetAsync(RedisArtistKeyPrefix + lang);
+                    if (val.HasValue)
+                        return JsonConvert.DeserializeObject<List<ArtistEntry>>(val);
+                }
+                catch { }
+            }
+            return DefaultArtistPools.TryGetValue(lang, out var p)
+                ? p.ToList()
+                : DefaultArtistPools.Values.SelectMany(a => a).ToList();
+        }
+
+        // 新增歌手到 Redis（供外部呼叫）
+        public async Task<bool> AddArtistAsync(string lang, string display, string lfm)
+        {
+            if (!_useRedis) return false;
+            var list = await GetArtistListAsync(lang);
+            if (list.Any(a => a.Lfm.Equals(lfm, StringComparison.OrdinalIgnoreCase))) return false; // 已存在
+            list.Add(new ArtistEntry(display, lfm));
+            await _redisDb.StringSetAsync(RedisArtistKeyPrefix + lang, JsonConvert.SerializeObject(list));
+            return true;
         }
 
         public bool HasActiveGame(ulong channelId) => _activeGames.ContainsKey(channelId);
         public ulong GetGameMessageId(ulong channelId) =>
             _activeGames.TryGetValue(channelId, out var s) ? s.GameMessageId : 0;
 
-        // ── 開始遊戲（第一步：準備 embed，尚未啟動計時器） ──────────────
+        // ── 開始遊戲 ─────────────────────────────────────────────────
         public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareGameAsync(
-            ulong channelId, string lang, string era)
+            ulong channelId, string lang)
         {
-            if (string.IsNullOrEmpty(_lastFmKey))
-                return (null, null, "Last.fm API Key 未設定，請在 appsettings.json 加入 LastFm:ApiKey");
-
-            var pool = await GetSongPoolAsync(lang, era);
-            if (pool.Count == 0)
-                return (null, null, "找不到足夠的歌曲，請換個類型或時代試試");
-
-            var rng = new Random();
-            var candidates = pool.OrderBy(_ => rng.Next()).Take(40).ToList();
-
-            (string artist, string title, List<string> lines) found = default;
-            foreach (var (artist, title) in candidates)
+            List<ArtistEntry> pool;
+            if (lang == "random")
             {
-                var lyrics = await FetchLyricsAsync(artist, title);
-                if (string.IsNullOrWhiteSpace(lyrics)) continue;
-
-                var lines = lyrics
-                    .Split('\n')
-                    .Select(l => l.Trim())
-                    .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
-                    .ToList();
-
-                if (lines.Count >= 6)
-                {
-                    found = (artist, title, lines);
-                    break;
-                }
+                // 合併所有語言的歌手
+                var all = new List<ArtistEntry>();
+                foreach (var l in DefaultArtistPools.Keys)
+                    all.AddRange(await GetArtistListAsync(l));
+                pool = all;
+            }
+            else
+            {
+                pool = await GetArtistListAsync(lang);
             }
 
-            if (found == default)
-                return (null, null, "這次找不到有完整歌詞的歌，請再試一次");
+            var rng = new Random();
+            var shuffled = pool.OrderBy(_ => rng.Next()).Take(5).ToList();
 
-            var state = new LyricsGameState
+            foreach (var artist in shuffled)
             {
-                ChannelId = channelId,
-                GameMessageId = 0,
-                Artist = found.artist,
-                Title = found.title,
-                LyricsLines = found.lines,
-                CurrentHintLevel = 0,
-                StartTime = DateTime.UtcNow,
-                IsActive = true,
-                Lang = lang,
-                Era = era,
-                TimerCts = new CancellationTokenSource(),
-            };
+                var songs = await GetArtistTopSongsAsync(artist.Lfm);
+                if (songs.Count == 0) continue;
 
-            _activeGames[channelId] = state;
-            var (embed, comp) = BuildGameEmbed(state);
-            return (embed, comp, null);
+                foreach (var title in songs.OrderBy(_ => rng.Next()))
+                {
+                    var lyrics = await FetchLyricsAsync(artist.Lfm, title);
+                    if (string.IsNullOrWhiteSpace(lyrics)) continue;
+
+                    var lines = lyrics
+                        .Split('\n')
+                        .Select(l => l.Trim())
+                        .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
+                        .ToList();
+                    if (lines.Count < 6) continue;
+
+                    var state = new LyricsGameState
+                    {
+                        ChannelId     = channelId,
+                        GameMessageId = 0,
+                        ArtistDisplay = artist.Display,
+                        ArtistLfm     = artist.Lfm,
+                        Title         = title,
+                        LyricsLines   = lines,
+                        CurrentHintLevel = 0,
+                        StartTime     = DateTime.UtcNow,
+                        IsActive      = true,
+                        Lang          = lang,
+                        TimerCts      = new CancellationTokenSource(),
+                    };
+                    _activeGames[channelId] = state;
+                    var (emb, comp) = BuildGameEmbed(state);
+                    return (emb, comp, null);
+                }
+            }
+            return (null, null, "這次找不到合適的歌詞，請再試一次");
         }
 
-        // ── 第二步：訊息已送出，啟動計時器 ──────────────────────────────
         public void StartTimer(ulong channelId, ulong messageId, ISocketMessageChannel channel)
         {
             if (!_activeGames.TryGetValue(channelId, out var state)) return;
@@ -121,64 +253,48 @@ namespace MusicBot2.Service
             _ = Task.Run(() => RunTimerAsync(state, channel));
         }
 
-        // ── 答題 ──────────────────────────────────────────────────────
         public (bool correct, Embed embed, ComponentBuilder comp) CheckAnswer(ulong channelId, string answer)
         {
             if (!_activeGames.TryGetValue(channelId, out var state) || !state.IsActive)
                 return (false, null, null);
-
             if (!IsCorrectAnswer(answer, state.Title))
                 return (false, null, null);
 
             state.IsActive = false;
             state.TimerCts.Cancel();
             _activeGames.Remove(channelId);
-
-            var embed = BuildRevealEmbed(state, $"🎉 答對了！");
-            var comp = BuildNextComp(channelId, state.Lang, state.Era);
-            return (true, embed, comp);
+            return (true, BuildRevealEmbed(state, "🎉 答對了！"), BuildNextComp(channelId, state.Lang));
         }
 
-        // ── 下一個提示（按鈕） ────────────────────────────────────────
         public (Embed embed, ComponentBuilder comp) AdvanceHint(ulong channelId)
         {
-            if (!_activeGames.TryGetValue(channelId, out var state) || !state.IsActive)
-                return (null, null);
-            if (state.CurrentHintLevel < 3)
-                state.CurrentHintLevel++;
+            if (!_activeGames.TryGetValue(channelId, out var state) || !state.IsActive) return (null, null);
+            if (state.CurrentHintLevel < 3) state.CurrentHintLevel++;
             return BuildGameEmbed(state);
         }
 
-        // ── 放棄 ──────────────────────────────────────────────────────
         public (Embed embed, ComponentBuilder comp) GiveUp(ulong channelId)
         {
             if (!_activeGames.TryGetValue(channelId, out var state)) return (null, null);
             state.IsActive = false;
             state.TimerCts.Cancel();
             _activeGames.Remove(channelId);
-            var embed = BuildRevealEmbed(state, "🏳️ 放棄");
-            var comp = BuildNextComp(channelId, state.Lang, state.Era);
-            return (embed, comp);
+            return (BuildRevealEmbed(state, "🏳️ 放棄"), BuildNextComp(channelId, state.Lang));
         }
 
-        // ── 結束遊戲 ──────────────────────────────────────────────────
         public void EndGame(ulong channelId)
         {
-            if (_activeGames.TryGetValue(channelId, out var state))
-            {
-                state.IsActive = false;
-                state.TimerCts.Cancel();
-                _activeGames.Remove(channelId);
-            }
+            if (!_activeGames.TryGetValue(channelId, out var state)) return;
+            state.IsActive = false;
+            state.TimerCts.Cancel();
+            _activeGames.Remove(channelId);
         }
 
-        // ── 計時器背景任務 ────────────────────────────────────────────
-        // 3 → 5 → 7 → 10 分鐘
+        // ── 計時器 ───────────────────────────────────────────────────
         private async Task RunTimerAsync(LyricsGameState state, ISocketMessageChannel channel)
         {
             var ct = state.TimerCts.Token;
-            // 各階段等待時間（分鐘）
-            var schedule = new[] { (3, 1), (2, 2), (2, 3), (3, -1) }; // (delay, hintLevel); -1 = timeout
+            var schedule = new[] { (3, 1), (2, 2), (2, 3), (3, -1) };
             try
             {
                 foreach (var (delayMin, hintLevel) in schedule)
@@ -188,118 +304,60 @@ namespace MusicBot2.Service
 
                     if (hintLevel == -1)
                     {
-                        // Timeout
                         state.IsActive = false;
                         _activeGames.Remove(state.ChannelId);
-                        var timeoutEmbed = BuildRevealEmbed(state, "⏰ 時間到！");
-                        var timeoutComp = BuildNextComp(state.ChannelId, state.Lang, state.Era);
-                        await UpdateMessageAsync(channel, state.GameMessageId, timeoutEmbed, timeoutComp);
+                        await UpdateMessageAsync(channel, state.GameMessageId,
+                            BuildRevealEmbed(state, "⏰ 時間到！"),
+                            BuildNextComp(state.ChannelId, state.Lang));
                     }
                     else
                     {
-                        // 自動推進提示（若使用者還沒手動推進）
-                        if (state.CurrentHintLevel < hintLevel)
-                            state.CurrentHintLevel = hintLevel;
-                        var (embed, comp) = BuildGameEmbed(state);
-                        await UpdateMessageAsync(channel, state.GameMessageId, embed, comp);
+                        if (state.CurrentHintLevel < hintLevel) state.CurrentHintLevel = hintLevel;
+                        var (emb, comp) = BuildGameEmbed(state);
+                        await UpdateMessageAsync(channel, state.GameMessageId, emb, comp);
                     }
                 }
             }
             catch (OperationCanceledException) { }
         }
 
-        private async Task UpdateMessageAsync(ISocketMessageChannel channel, ulong msgId, Embed embed, ComponentBuilder comp)
+        private async Task UpdateMessageAsync(ISocketMessageChannel ch, ulong msgId, Embed emb, ComponentBuilder comp)
         {
             try
             {
-                var msg = await channel.GetMessageAsync(msgId) as IUserMessage;
-                if (msg != null)
-                    await msg.ModifyAsync(m => { m.Embed = embed; m.Components = comp?.Build(); });
+                var msg = await ch.GetMessageAsync(msgId) as IUserMessage;
+                if (msg != null) await msg.ModifyAsync(m => { m.Embed = emb; m.Components = comp?.Build(); });
             }
             catch { }
         }
 
-        // ── 歌曲池：Last.fm tag.getTopTracks ──────────────────────────
-        private async Task<List<(string artist, string title)>> GetSongPoolAsync(string lang, string era)
+        // ── Last.fm artist.getTopTracks ───────────────────────────────
+        private async Task<List<string>> GetArtistTopSongsAsync(string artistLfm)
         {
-            var cacheKey = $"{lang}|{era}";
-            if (_songCache.TryGetValue(cacheKey, out var cached) &&
-                DateTime.UtcNow - cached.cachedAt < TimeSpan.FromHours(24))
-                return cached.songs;
-
-            var langTagList = LangTags.GetValueOrDefault(lang, LangTags["random"]);
-            var eraTagList = EraTags.GetValueOrDefault(era, Array.Empty<string>());
-
-            // 語言 tag 前 100 首（1 頁 × 100）
-            var langSongs = new List<(string, string)>();
-            foreach (var tag in langTagList)
-            {
-                for (int page = 1; page <= 1; page++)
-                {
-                    var fetched = await FetchLastFmTopTracksAsync(tag, page);
-                    langSongs.AddRange(fetched);
-                    if (fetched.Count < 100) break;
-                    await Task.Delay(220);
-                }
-            }
-
-            List<(string, string)> songs;
-            if (!eraTagList.Any())
-            {
-                songs = langSongs;
-            }
-            else
-            {
-                // 年代 tag 前 100 首，取 key set 做交集
-                var eraSet = new HashSet<string>();
-                foreach (var tag in eraTagList)
-                {
-                    for (int page = 1; page <= 1; page++)
-                    {
-                        var fetched = await FetchLastFmTopTracksAsync(tag, page);
-                        foreach (var (a, t) in fetched)
-                            eraSet.Add($"{a.ToLowerInvariant()}|||{t.ToLowerInvariant()}");
-                        if (fetched.Count < 100) break;
-                        await Task.Delay(220);
-                    }
-                }
-                // 語言 top 200 與年代 top 200 的交集通常只有 10~30 首，已足夠
-
-                var intersection = langSongs
-                    .Where(s => eraSet.Contains($"{s.Item1.ToLowerInvariant()}|||{s.Item2.ToLowerInvariant()}"))
-                    .ToList();
-
-                // 交集太少就退回只用語言 tag
-                songs = intersection.Count >= 10 ? intersection : langSongs;
-            }
-
-            _songCache[cacheKey] = (songs, DateTime.UtcNow);
-            return songs;
-        }
-
-        private async Task<List<(string artist, string title)>> FetchLastFmTopTracksAsync(string tag, int page)
-        {
+            if (string.IsNullOrEmpty(_lastFmKey)) return new List<string>();
             try
             {
-                var url = $"https://ws.audioscrobbler.com/2.0/?method=tag.gettoptracks" +
-                          $"&tag={Uri.EscapeDataString(tag)}&api_key={_lastFmKey}" +
-                          $"&format=json&limit=100&page={page}";
-                var resp = await _http.GetAsync(url);
-                var json = await resp.Content.ReadAsStringAsync();
+                var url = $"https://ws.audioscrobbler.com/2.0/?method=artist.gettoptracks" +
+                          $"&artist={Uri.EscapeDataString(artistLfm)}" +
+                          $"&api_key={_lastFmKey}&format=json&limit=50";
+                var json = await _http.GetStringAsync(url);
                 var root = JObject.Parse(json);
-                var tracks = root["tracks"]?["track"] as JArray;
-                if (tracks == null) return new();
-                return tracks
-                    .Select(t => (
-                        t["artist"]?["name"]?.ToString() ?? "",
-                        t["name"]?.ToString() ?? ""))
-                    .Where(t => !string.IsNullOrEmpty(t.Item1) && !string.IsNullOrEmpty(t.Item2))
+                var tracks = root["toptracks"]?["track"] as JArray;
+                if (tracks == null || tracks.Count == 0) return new List<string>();
+
+                var titles = tracks
+                    .Select(t => t["name"]?.ToString() ?? "")
+                    .Where(t => !string.IsNullOrWhiteSpace(t))
                     .ToList();
+
+                // 不足 50 首→取前一半（無條件進位）
+                int limit = titles.Count >= 50 ? 50 : (int)Math.Ceiling(titles.Count / 2.0);
+                return titles.Take(limit).ToList();
             }
-            catch { return new(); }
+            catch { return new List<string>(); }
         }
 
-        // ── lrclib.net 歌詞（嘗試最多 5 筆結果） ─────────────────────
+        // ── lrclib.net ───────────────────────────────────────────────
         private async Task<string> FetchLyricsAsync(string artist, string title)
         {
             try
@@ -307,13 +365,11 @@ namespace MusicBot2.Service
                 var url = $"https://lrclib.net/api/search" +
                           $"?artist_name={Uri.EscapeDataString(artist)}" +
                           $"&track_name={Uri.EscapeDataString(title)}";
-                var resp = await _http.GetAsync(url);
-                var json = await resp.Content.ReadAsStringAsync();
+                var json = await _http.GetStringAsync(url);
                 var results = JArray.Parse(json);
 
                 foreach (var r in results.Take(5))
                 {
-                    // 優先 plainLyrics，沒有才用 syncedLyrics（需去掉時間標記）
                     var plain = r["plainLyrics"]?.ToString();
                     if (!string.IsNullOrWhiteSpace(plain)) return plain;
 
@@ -326,7 +382,7 @@ namespace MusicBot2.Service
             catch { return null; }
         }
 
-        // ── Embed 建構 ────────────────────────────────────────────────
+        // ── Embed ────────────────────────────────────────────────────
         private static (Embed embed, ComponentBuilder comp) BuildGameEmbed(LyricsGameState state)
         {
             var snippet4 = ExtractSnippet(state.LyricsLines, 4);
@@ -339,25 +395,25 @@ namespace MusicBot2.Service
                 case 0:
                     eb.WithTitle("🎵 猜猜這是哪首歌？")
                       .WithDescription($"```\n{snippet4}\n```")
-                      .WithFooter($"直接在頻道輸入歌名作答 · 3 分鐘後自動顯示提示 1");
+                      .WithFooter("直接在頻道輸入歌名作答 · 可輸入漢字、拼音、日文或英文 · 3 分後提示 1");
                     break;
                 case 1:
                     eb.WithTitle("🎵 猜猜這是哪首歌？")
                       .WithDescription($"```\n{snippet8}\n```")
-                      .WithFooter($"已過 {elapsed} 分鐘 · 提示 1：更多歌詞 · 5 分後顯示提示 2");
+                      .WithFooter($"已過 {elapsed} 分 · 提示 1：更多歌詞 · 5 分後提示 2");
                     break;
                 case 2:
                     eb.WithTitle("🎵 猜猜這是哪首歌？")
                       .WithDescription($"```\n{snippet8}\n```")
-                      .AddField("🎤 歌手", state.Artist)
-                      .WithFooter($"已過 {elapsed} 分鐘 · 提示 2：歌手名 · 7 分後顯示提示 3");
+                      .AddField("🎤 歌手", state.ArtistDisplay, inline: true)
+                      .WithFooter($"已過 {elapsed} 分 · 提示 2：歌手名 · 7 分後提示 3");
                     break;
-                case 3:
+                default:
                     eb.WithTitle("🎵 猜猜這是哪首歌？")
                       .WithDescription($"```\n{snippet8}\n```")
-                      .AddField("🎤 歌手", state.Artist)
-                      .AddField("🎵 歌名", MaskTitle(state.Title))
-                      .WithFooter($"已過 {elapsed} 分鐘 · 提示 3：歌名挖空 · 10 分後揭曉答案");
+                      .AddField("🎤 歌手", state.ArtistDisplay, inline: true)
+                      .AddField("🎵 歌名", MaskTitle(state.Title), inline: true)
+                      .WithFooter($"已過 {elapsed} 分 · 提示 3：歌名挖空 · 10 分後揭曉");
                     break;
             }
 
@@ -366,47 +422,39 @@ namespace MusicBot2.Service
                     ButtonStyle.Primary, disabled: state.CurrentHintLevel >= 3, row: 0)
                 .WithButton("🏳️ 放棄", $"lyricsgame_giveup_{state.ChannelId}",
                     ButtonStyle.Danger, row: 0);
-
             return (eb.Build(), comp);
         }
 
-        private static Embed BuildRevealEmbed(LyricsGameState state, string header)
-        {
-            return new EmbedBuilder()
+        private static Embed BuildRevealEmbed(LyricsGameState state, string header) =>
+            new EmbedBuilder()
                 .WithColor(new Color(0x57F287))
                 .WithTitle(header)
                 .AddField("🎵 歌曲", state.Title, inline: true)
-                .AddField("🎤 歌手", state.Artist, inline: true)
+                .AddField("🎤 歌手", state.ArtistDisplay, inline: true)
                 .Build();
-        }
 
-        private static ComponentBuilder BuildNextComp(ulong channelId, string lang, string era)
-        {
-            return new ComponentBuilder()
-                .WithButton("▶️ 繼續下一題", $"lyricsgame_next_{channelId}_{lang}_{era}", ButtonStyle.Success, row: 0)
-                .WithButton("⏹️ 結束遊戲", $"lyricsgame_end_{channelId}", ButtonStyle.Secondary, row: 0);
-        }
+        private static ComponentBuilder BuildNextComp(ulong channelId, string lang) =>
+            new ComponentBuilder()
+                .WithButton("▶️ 繼續下一題", $"lyricsgame_next_{channelId}_{lang}", ButtonStyle.Success)
+                .WithButton("⏹️ 結束遊戲", $"lyricsgame_end_{channelId}", ButtonStyle.Secondary);
 
-        // ── 工具方法 ──────────────────────────────────────────────────
         private static string ExtractSnippet(List<string> lines, int count)
         {
             if (lines.Count <= count) return string.Join("\n", lines);
-            int start = Math.Max(0, lines.Count / 3); // 從 1/3 處開始，避免前奏
-            start = Math.Min(start, lines.Count - count);
+            int start = Math.Min(Math.Max(0, lines.Count / 3), lines.Count - count);
             return string.Join("\n", lines.Skip(start).Take(count));
         }
 
         private static string MaskTitle(string title)
         {
             var sb = new StringBuilder();
-            bool hasCjk = title.Any(c => c >= 0x4E00 && c <= 0x9FFF);
-
+            bool hasCjk = title.Any(c => c >= 0x4E00 && c <= 0x9FFF || c >= 0x3040 && c <= 0x30FF);
             if (hasCjk)
             {
                 bool mask = false;
                 foreach (char c in title)
                 {
-                    bool isCjk = c >= 0x4E00 && c <= 0x9FFF;
+                    bool isCjk = c >= 0x4E00 && c <= 0x9FFF || c >= 0x3040 && c <= 0x30FF;
                     sb.Append(isCjk && mask ? '＿' : c);
                     if (isCjk) mask = !mask;
                 }
@@ -429,26 +477,35 @@ namespace MusicBot2.Service
         private static bool IsCorrectAnswer(string input, string title)
         {
             static string Norm(string s) =>
-                Regex.Replace(s, @"[\s\p{P}　，。！？、…·•]+", "").ToLowerInvariant();
+                Regex.Replace(s.ToLowerInvariant(),
+                    @"[\s\p{P}　，。！？、…·•・ー～『』「」【】《》〈〉]+", "");
             var ni = Norm(input);
             var nt = Norm(title);
-            // 輸入包含歌名，或歌名包含輸入且輸入夠長
+            if (ni.Length < 1 || nt.Length == 0) return false;
             return ni.Contains(nt) || (nt.Contains(ni) && ni.Length >= Math.Max(2, nt.Length / 2));
         }
+    }
+
+    public class ArtistEntry
+    {
+        public string Display { get; set; }
+        public string Lfm { get; set; }
+        public ArtistEntry() { }
+        public ArtistEntry(string display, string lfm) { Display = display; Lfm = lfm; }
     }
 
     public class LyricsGameState
     {
         public ulong ChannelId { get; set; }
         public ulong GameMessageId { get; set; }
-        public string Artist { get; set; }
+        public string ArtistDisplay { get; set; }
+        public string ArtistLfm { get; set; }
         public string Title { get; set; }
         public List<string> LyricsLines { get; set; }
         public int CurrentHintLevel { get; set; }
         public DateTime StartTime { get; set; }
         public bool IsActive { get; set; }
         public string Lang { get; set; }
-        public string Era { get; set; }
         public CancellationTokenSource TimerCts { get; set; }
     }
 }
