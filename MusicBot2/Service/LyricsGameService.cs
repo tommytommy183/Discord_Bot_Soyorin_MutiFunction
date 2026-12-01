@@ -369,6 +369,8 @@ namespace MusicBot2.Service
                 var titles = tracks
                     .Select(t => t["name"]?.ToString() ?? "")
                     .Where(t => !string.IsNullOrWhiteSpace(t))
+                    .Select(CleanTitle)
+                    .Distinct()
                     .ToList();
 
                 if (difficulty == "hard") return titles;
@@ -495,15 +497,40 @@ namespace MusicBot2.Service
             return sb.ToString();
         }
 
+        // 移除版本後綴，例如 "NIGHT DANCER - Yaffle Holiday Remix - Spotify Singles" → "NIGHT DANCER"
+        private static string CleanTitle(string title)
+        {
+            // 移除 " - <含關鍵字>" 後綴（可重複）
+            title = Regex.Replace(title,
+                @"\s*[-–]\s*[^-–]*(?:remix|mix|edit|live|acoustic|version|remaster|spotify|radio|feat\.?|cover)[^\-–]*.*$",
+                "", RegexOptions.IgnoreCase).Trim();
+            // 移除括號版本後綴，例如 "(Taylor's Version)" "(feat. ...)"
+            title = Regex.Replace(title,
+                @"\s*\([^)]*(?:remix|mix|edit|live|acoustic|version|remaster|feat\.?)[^)]*\)",
+                "", RegexOptions.IgnoreCase).Trim();
+            return title;
+        }
+
         private static bool IsCorrectAnswer(string input, string title)
         {
             static string Norm(string s) =>
                 Regex.Replace(s.ToLowerInvariant(),
                     @"[\s\p{P}　，。！？、…·•・ー～『』「」【】《》〈〉]+", "");
+
             var ni = Norm(input);
-            var nt = Norm(title);
-            if (ni.Length < 1 || nt.Length == 0) return false;
-            return ni.Contains(nt) || (nt.Contains(ni) && ni.Length >= Math.Max(2, nt.Length / 2));
+            if (ni.Length < 1) return false;
+
+            // 主標題 + " - " 前的基底標題都接受（防止 CleanTitle 沒清乾淨的情況）
+            var titlesToCheck = new List<string> { title };
+            if (title.Contains(" - "))
+                titlesToCheck.Add(title[..title.IndexOf(" - ")]);
+
+            return titlesToCheck.Any(t =>
+            {
+                var nt = Norm(t);
+                if (nt.Length == 0) return false;
+                return ni.Contains(nt) || (nt.Contains(ni) && ni.Length >= Math.Max(2, nt.Length / 2));
+            });
         }
     }
 
