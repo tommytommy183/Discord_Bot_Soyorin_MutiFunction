@@ -1786,13 +1786,14 @@ public class Program
                 }
                 else if (cid.StartsWith("lyricsgame_next_"))
                 {
-                    // lyricsgame_next_{channelId}_{lang}_{difficulty}
+                    // lyricsgame_next_{channelId}_{lang}_{difficulty}_{mode}
                     var raw = cid["lyricsgame_next_".Length..];
                     var parts = raw.Split('_');
                     var channelId = ulong.Parse(parts[0]);
                     var lang = parts[1];
                     var difficulty = parts.Length > 2 ? parts[2] : "normal";
-                    var (emb, comp2, err) = await lgSvc.PrepareGameAsync(channelId, lang, difficulty);
+                    var mode = parts.Length > 3 ? parts[3] : "artist";
+                    var (emb, comp2, err) = await lgSvc.PrepareGameAsync(channelId, lang, difficulty, mode);
                     if (err != null)
                     {
                         await component.FollowupAsync($"❌ {err}", ephemeral: true);

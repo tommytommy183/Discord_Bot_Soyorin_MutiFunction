@@ -621,7 +621,9 @@ namespace MusicBot2.SlahCommands
              Choice("國語", "mandarin"), Choice("隨機", "random")]
             [Summary("語言類型", "歌曲語言")] string lang = "random",
             [Choice("簡單 (top 25)", "easy"), Choice("普通 (top 50)", "normal"), Choice("困難 (全部)", "hard")]
-            [Summary("難度", "簡單＝知名歌曲較多，困難＝冷門歌也會出")] string difficulty = "normal")
+            [Summary("難度", "簡單＝知名歌曲較多，困難＝冷門歌也會出")] string difficulty = "normal",
+            [Choice("依歌手", "artist"), Choice("依排名", "chart")]
+            [Summary("模式", "依歌手＝從歌手清單隨機，依排名＝Last.fm 全球排行榜")] string mode = "artist")
         {
             await DeferAsync();
             var channelId = Context.Channel.Id;
@@ -632,7 +634,7 @@ namespace MusicBot2.SlahCommands
                 return;
             }
 
-            var (embed, comp, error) = await _lyricsGameService.PrepareGameAsync(channelId, lang, difficulty);
+            var (embed, comp, error) = await _lyricsGameService.PrepareGameAsync(channelId, lang, difficulty, mode);
             if (error != null)
             {
                 await FollowupAsync($"❌ {error}", ephemeral: true);
