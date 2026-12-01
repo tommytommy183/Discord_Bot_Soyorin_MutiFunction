@@ -175,7 +175,7 @@ public class Program
                 )
             .AddSingleton<LyrisService>()
             .AddSingleton<LyricsDisplayService>()
-            .AddSingleton<LyricsGameService>(sp => new LyricsGameService(configer, redisConn))
+            .AddSingleton<LyricsGameService>(sp => new LyricsGameService(configer, MusicBot2.Helpers.RedisConnection.Get(redisConn)))
             .AddSingleton<FishAudioService>(sp =>
                 new FishAudioService(fishAudioApiKey))
             .AddSingleton<GroqWhisperService>(sp =>
@@ -1786,12 +1786,13 @@ public class Program
                 }
                 else if (cid.StartsWith("lyricsgame_next_"))
                 {
-                    // lyricsgame_next_{channelId}_{lang}
+                    // lyricsgame_next_{channelId}_{lang}_{difficulty}
                     var raw = cid["lyricsgame_next_".Length..];
-                    var lastUs = raw.LastIndexOf('_');
-                    var channelId = ulong.Parse(raw[..lastUs]);
-                    var lang = raw[(lastUs + 1)..];
-                    var (emb, comp2, err) = await lgSvc.PrepareGameAsync(channelId, lang);
+                    var parts = raw.Split('_');
+                    var channelId = ulong.Parse(parts[0]);
+                    var lang = parts[1];
+                    var difficulty = parts.Length > 2 ? parts[2] : "normal";
+                    var (emb, comp2, err) = await lgSvc.PrepareGameAsync(channelId, lang, difficulty);
                     if (err != null)
                     {
                         await component.Message.ModifyAsync(m => { m.Content = $"❌ {err}"; m.Components = new ComponentBuilder().Build(); });

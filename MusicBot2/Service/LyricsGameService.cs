@@ -207,12 +207,11 @@ namespace MusicBot2.Service
 
         // ── 開始遊戲 ─────────────────────────────────────────────────
         public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareGameAsync(
-            ulong channelId, string lang)
+            ulong channelId, string lang, string difficulty = "normal")
         {
             List<ArtistEntry> pool;
             if (lang == "random")
             {
-                // 合併所有語言的歌手
                 var all = new List<ArtistEntry>();
                 foreach (var l in DefaultArtistPools.Keys)
                     all.AddRange(await GetArtistListAsync(l));
@@ -228,7 +227,7 @@ namespace MusicBot2.Service
 
             foreach (var artist in shuffled)
             {
-                var songs = await GetArtistTopSongsAsync(artist.Lfm);
+                var songs = await GetArtistTopSongsAsync(artist.Lfm, difficulty);
                 if (songs.Count == 0) continue;
 
                 foreach (var title in songs.OrderBy(_ => rng.Next()))
@@ -245,17 +244,18 @@ namespace MusicBot2.Service
 
                     var state = new LyricsGameState
                     {
-                        ChannelId     = channelId,
-                        GameMessageId = 0,
-                        ArtistDisplay = artist.Display,
-                        ArtistLfm     = artist.Lfm,
-                        Title         = title,
-                        LyricsLines   = lines,
+                        ChannelId        = channelId,
+                        GameMessageId    = 0,
+                        ArtistDisplay    = artist.Display,
+                        ArtistLfm        = artist.Lfm,
+                        Title            = title,
+                        LyricsLines      = lines,
                         CurrentHintLevel = 0,
-                        StartTime     = DateTime.UtcNow,
-                        IsActive      = true,
-                        Lang          = lang,
-                        TimerCts      = new CancellationTokenSource(),
+                        StartTime        = DateTime.UtcNow,
+                        IsActive         = true,
+                        Lang             = lang,
+                        Difficulty       = difficulty,
+                        TimerCts         = new CancellationTokenSource(),
                     };
                     _activeGames[channelId] = state;
                     var (emb, comp) = BuildGameEmbed(state);
@@ -282,7 +282,7 @@ namespace MusicBot2.Service
             state.IsActive = false;
             state.TimerCts.Cancel();
             _activeGames.Remove(channelId);
-            return (true, BuildRevealEmbed(state, "🎉 答對了！"), BuildNextComp(channelId, state.Lang));
+            return (true, BuildRevealEmbed(state, "🎉 答對了！"), BuildNextComp(channelId, state.Lang, state.Difficulty));
         }
 
         public (Embed embed, ComponentBuilder comp) AdvanceHint(ulong channelId)
@@ -298,7 +298,7 @@ namespace MusicBot2.Service
             state.IsActive = false;
             state.TimerCts.Cancel();
             _activeGames.Remove(channelId);
-            return (BuildRevealEmbed(state, "🏳️ 放棄"), BuildNextComp(channelId, state.Lang));
+            return (BuildRevealEmbed(state, "🏳️ 放棄"), BuildNextComp(channelId, state.Lang, state.Difficulty));
         }
 
         public void EndGame(ulong channelId)
@@ -327,7 +327,7 @@ namespace MusicBot2.Service
                         _activeGames.Remove(state.ChannelId);
                         await UpdateMessageAsync(channel, state.GameMessageId,
                             BuildRevealEmbed(state, "⏰ 時間到！"),
-                            BuildNextComp(state.ChannelId, state.Lang));
+                            BuildNextComp(state.ChannelId, state.Lang, state.Difficulty));
                     }
                     else
                     {
@@ -351,14 +351,16 @@ namespace MusicBot2.Service
         }
 
         // ── Last.fm artist.getTopTracks ───────────────────────────────
-        private async Task<List<string>> GetArtistTopSongsAsync(string artistLfm)
+        // difficulty: easy=25, normal=50, hard=200（困難不砍池）
+        private async Task<List<string>> GetArtistTopSongsAsync(string artistLfm, string difficulty = "normal")
         {
             if (string.IsNullOrEmpty(_lastFmKey)) return new List<string>();
+            int apiLimit = difficulty switch { "easy" => 25, "hard" => 200, _ => 50 };
             try
             {
                 var url = $"https://ws.audioscrobbler.com/2.0/?method=artist.gettoptracks" +
                           $"&artist={Uri.EscapeDataString(artistLfm)}" +
-                          $"&api_key={_lastFmKey}&format=json&limit=50";
+                          $"&api_key={_lastFmKey}&format=json&limit={apiLimit}";
                 var json = await _http.GetStringAsync(url);
                 var root = JObject.Parse(json);
                 var tracks = root["toptracks"]?["track"] as JArray;
@@ -369,9 +371,9 @@ namespace MusicBot2.Service
                     .Where(t => !string.IsNullOrWhiteSpace(t))
                     .ToList();
 
-                // 不足 50 首→取前一半（無條件進位）
-                int limit = titles.Count >= 50 ? 50 : (int)Math.Ceiling(titles.Count / 2.0);
-                return titles.Take(limit).ToList();
+                if (difficulty == "hard") return titles;
+                int take = titles.Count >= apiLimit ? apiLimit : (int)Math.Ceiling(titles.Count / 2.0);
+                return titles.Take(take).ToList();
             }
             catch { return new List<string>(); }
         }
@@ -452,9 +454,9 @@ namespace MusicBot2.Service
                 .AddField("🎤 歌手", state.ArtistDisplay, inline: true)
                 .Build();
 
-        private static ComponentBuilder BuildNextComp(ulong channelId, string lang) =>
+        private static ComponentBuilder BuildNextComp(ulong channelId, string lang, string difficulty) =>
             new ComponentBuilder()
-                .WithButton("▶️ 繼續下一題", $"lyricsgame_next_{channelId}_{lang}", ButtonStyle.Success)
+                .WithButton("▶️ 繼續下一題", $"lyricsgame_next_{channelId}_{lang}_{difficulty}", ButtonStyle.Success)
                 .WithButton("⏹️ 結束遊戲", $"lyricsgame_end_{channelId}", ButtonStyle.Secondary);
 
         private static string ExtractSnippet(List<string> lines, int count)
@@ -525,6 +527,7 @@ namespace MusicBot2.Service
         public DateTime StartTime { get; set; }
         public bool IsActive { get; set; }
         public string Lang { get; set; }
+        public string Difficulty { get; set; }
         public CancellationTokenSource TimerCts { get; set; }
     }
 }

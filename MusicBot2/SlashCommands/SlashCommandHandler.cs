@@ -619,7 +619,9 @@ namespace MusicBot2.SlahCommands
         public async Task LyricsGameAsync(
             [Choice("English", "english"), Choice("日文", "jpop"),
              Choice("國語", "mandarin"), Choice("隨機", "random")]
-            [Summary("語言類型", "歌曲語言")] string lang = "random")
+            [Summary("語言類型", "歌曲語言")] string lang = "random",
+            [Choice("簡單 (top 25)", "easy"), Choice("普通 (top 50)", "normal"), Choice("困難 (全部)", "hard")]
+            [Summary("難度", "簡單＝知名歌曲較多，困難＝冷門歌也會出")] string difficulty = "normal")
         {
             await DeferAsync();
             var channelId = Context.Channel.Id;
@@ -630,7 +632,7 @@ namespace MusicBot2.SlahCommands
                 return;
             }
 
-            var (embed, comp, error) = await _lyricsGameService.PrepareGameAsync(channelId, lang);
+            var (embed, comp, error) = await _lyricsGameService.PrepareGameAsync(channelId, lang, difficulty);
             if (error != null)
             {
                 await FollowupAsync($"❌ {error}", ephemeral: true);
@@ -639,20 +641,6 @@ namespace MusicBot2.SlahCommands
 
             var msg = await FollowupAsync(embed: embed, components: comp?.Build());
             _lyricsGameService.StartTimer(channelId, msg.Id, Context.Channel);
-        }
-
-        [SlashCommand("猜歌詞重置歌手清單", "強制重新把預設歌手清單寫入 Redis（for 豬頭馬又 only）")]
-        public async Task LyricsGameReseedAsync()
-        {
-            await DeferAsync(ephemeral: true);
-            var userId = Context.User.Id;
-            if (userId != 415032840925741056)
-            {
-                await FollowupAsync("❌ 你沒有權限執行這個指令！", ephemeral: true);
-                return;
-            }
-            await _lyricsGameService.ForceSeedArtistPoolsAsync();
-            await FollowupAsync("✅ 已強制重寫歌手清單至 Redis", ephemeral: true);
         }
 
         [SlashCommand("查詢殘酷二選一可用題目", "查詢2pick.app上的題目，可用ID開啟遊戲")]
