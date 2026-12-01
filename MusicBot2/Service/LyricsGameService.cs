@@ -26,23 +26,24 @@ namespace MusicBot2.Service
         private readonly Dictionary<ulong, LyricsGameState> _activeGames = new();
 
         // Last.fm tag 對應表
+        // 語言 tag：用 "top 40" / "chart" 確保是主流熱門曲目
         private static readonly Dictionary<string, string[]> LangTags = new()
         {
-            ["english"]  = new[] { "pop", "rock" },
+            ["english"]  = new[] { "top 40", "pop" },
             ["jpop"]     = new[] { "j-pop" },
             ["anime"]    = new[] { "anime" },
-            ["mandarin"] = new[] { "mandopop", "c-pop" },
-            ["random"]   = new[] { "pop", "top 40" },
+            ["mandarin"] = new[] { "mandopop" },
+            ["random"]   = new[] { "top 40", "worldwide" },
         };
 
+        // 年代 tag：每跨度 20 年
         private static readonly Dictionary<string, string[]> EraTags = new()
         {
-            ["6080"]   = new[] { "60s", "70s", "80s" },
-            ["90s"]    = new[] { "90s" },
-            ["00s"]    = new[] { "2000s" },
-            ["10s"]    = new[] { "2010s" },
-            ["20s"]    = new[] { "2020s" },
-            ["random"] = Array.Empty<string>(),
+            ["1960_1980"] = new[] { "60s", "70s" },
+            ["1980_2000"] = new[] { "80s", "90s" },
+            ["2000_2020"] = new[] { "2000s", "2010s" },
+            ["2020_now"]  = new[] { "2020s" },
+            ["random"]    = Array.Empty<string>(),
         };
 
         public LyricsGameService(IConfiguration config)
@@ -229,16 +230,16 @@ namespace MusicBot2.Service
             var langTagList = LangTags.GetValueOrDefault(lang, LangTags["random"]);
             var eraTagList = EraTags.GetValueOrDefault(era, Array.Empty<string>());
 
-            // 語言 tag 前 500 首（5 頁 × 100）
+            // 語言 tag 前 200 首（2 頁 × 100）
             var langSongs = new List<(string, string)>();
             foreach (var tag in langTagList)
             {
-                for (int page = 1; page <= 5; page++)
+                for (int page = 1; page <= 2; page++)
                 {
                     var fetched = await FetchLastFmTopTracksAsync(tag, page);
                     langSongs.AddRange(fetched);
                     if (fetched.Count < 100) break;
-                    await Task.Delay(220); // Last.fm: ~5 req/sec
+                    await Task.Delay(220);
                 }
             }
 
@@ -262,6 +263,7 @@ namespace MusicBot2.Service
                         await Task.Delay(220);
                     }
                 }
+                // 語言 top 200 與年代 top 200 的交集通常只有 10~30 首，已足夠
 
                 var intersection = langSongs
                     .Where(s => eraSet.Contains($"{s.Item1.ToLowerInvariant()}|||{s.Item2.ToLowerInvariant()}"))

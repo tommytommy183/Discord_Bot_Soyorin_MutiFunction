@@ -620,8 +620,8 @@ namespace MusicBot2.SlahCommands
             [Choice("English", "english"), Choice("日文 J-pop", "jpop"), Choice("日文 動漫歌", "anime"),
              Choice("國語", "mandarin"), Choice("隨機", "random")]
             [Summary("語言類型", "歌曲語言 / 類型")] string lang = "random",
-            [Choice("60-80年代", "6080"), Choice("90年代", "90s"), Choice("00年代", "00s"),
-             Choice("10年代", "10s"), Choice("20年代", "20s"), Choice("隨機", "random")]
+            [Choice("1960年～1980年", "1960_1980"), Choice("1980年～2000年", "1980_2000"),
+             Choice("2000年～2020年", "2000_2020"), Choice("2020年至今", "2020_now"), Choice("隨機", "random")]
             [Summary("時代", "歌曲年代")] string era = "random")
         {
             await DeferAsync();
