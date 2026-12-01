@@ -456,13 +456,30 @@ namespace MusicBot2.Service
             return (eb.Build(), comp);
         }
 
-        private static Embed BuildRevealEmbed(LyricsGameState state, string header) =>
-            new EmbedBuilder()
-                .WithColor(new Color(0x57F287))
+        private static Embed BuildRevealEmbed(LyricsGameState state, string header)
+        {
+            var snippet4 = ExtractSnippet(state.LyricsLines, 4);
+            var snippet8 = ExtractSnippet(state.LyricsLines, 8);
+            bool isSuccess = header.StartsWith("🎉");
+            var color = isSuccess ? new Color(0x57F287) : new Color(0xED4245);
+
+            // 保留當下顯示的歌詞段落：hint 0 顯示 4 行，其餘顯示 8 行
+            var snippet = state.CurrentHintLevel >= 1 ? snippet8 : snippet4;
+
+            var eb = new EmbedBuilder()
+                .WithColor(color)
                 .WithTitle(header)
-                .AddField("🎵 歌曲", state.Title, inline: true)
-                .AddField("🎤 歌手", state.ArtistDisplay, inline: true)
-                .Build();
+                .WithDescription($"```\n{snippet}\n```");
+
+            // 若提示 2+ 已揭露歌手，保留
+            if (state.CurrentHintLevel >= 2)
+                eb.AddField("🎤 歌手", state.ArtistDisplay, inline: true);
+
+            // 揭曉答案
+            eb.AddField("🎵 答案", state.Title, inline: true);
+
+            return eb.Build();
+        }
 
         private static ComponentBuilder BuildNextComp(ulong channelId, string lang, string difficulty) =>
             new ComponentBuilder()
