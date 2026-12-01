@@ -175,6 +175,7 @@ public class Program
                 )
             .AddSingleton<LyrisService>()
             .AddSingleton<LyricsDisplayService>()
+            .AddSingleton<LyricsGameService>(sp => new LyricsGameService(sp.GetRequiredService<IConfiguration>()))
             .AddSingleton<FishAudioService>(sp =>
                 new FishAudioService(fishAudioApiKey))
             .AddSingleton<GroqWhisperService>(sp =>
@@ -1762,6 +1763,59 @@ public class Program
                     }
                 }
             }
+            // ── 猜歌詞遊戲 ───────────────────────────────────────────
+            else if (component.Data.CustomId.StartsWith("lyricsgame_"))
+            {
+                var lgSvc = _services.GetService<LyricsGameService>();
+                var cid = component.Data.CustomId;
+                await component.DeferAsync();
+
+                if (cid.StartsWith("lyricsgame_hint_"))
+                {
+                    var channelId = ulong.Parse(cid["lyricsgame_hint_".Length..]);
+                    var (emb, comp2) = lgSvc.AdvanceHint(channelId);
+                    if (emb != null)
+                        await component.Message.ModifyAsync(m => { m.Embed = emb; m.Components = comp2?.Build(); });
+                }
+                else if (cid.StartsWith("lyricsgame_giveup_"))
+                {
+                    var channelId = ulong.Parse(cid["lyricsgame_giveup_".Length..]);
+                    var (emb, comp2) = lgSvc.GiveUp(channelId);
+                    if (emb != null)
+                        await component.Message.ModifyAsync(m => { m.Embed = emb; m.Components = comp2?.Build(); });
+                }
+                else if (cid.StartsWith("lyricsgame_next_"))
+                {
+                    // lyricsgame_next_{channelId}_{lang}_{era}
+                    var raw = cid["lyricsgame_next_".Length..];
+                    var firstUs = raw.IndexOf('_');
+                    var channelId = ulong.Parse(raw[..firstUs]);
+                    var rest = raw[(firstUs + 1)..];
+                    var lastUs = rest.LastIndexOf('_');
+                    var lang = rest[..lastUs];
+                    var era = rest[(lastUs + 1)..];
+                    var (emb, comp2, err) = await lgSvc.PrepareGameAsync(channelId, lang, era);
+                    if (err != null)
+                    {
+                        await component.Message.ModifyAsync(m => { m.Content = $"❌ {err}"; m.Components = new ComponentBuilder().Build(); });
+                    }
+                    else
+                    {
+                        await component.Message.ModifyAsync(m => { m.Embed = emb; m.Components = comp2?.Build(); });
+                        lgSvc.StartTimer(channelId, component.Message.Id, component.Channel);
+                    }
+                }
+                else if (cid.StartsWith("lyricsgame_end_"))
+                {
+                    var channelId = ulong.Parse(cid["lyricsgame_end_".Length..]);
+                    lgSvc.EndGame(channelId);
+                    await component.Message.ModifyAsync(m =>
+                    {
+                        m.Components = new ComponentBuilder().Build();
+                        m.Content = "⏹️ 遊戲結束";
+                    });
+                }
+            }
             // 處理歌詞控制按鈕
             else if (component.Data.CustomId.StartsWith("lyrics_"))
             {
@@ -2693,6 +2747,25 @@ public class Program
             {
                 await message.Channel.SendMessageAsync(embed: ygoEmbed, components: ygoComp?.Build());
                 return;
+            }
+        }
+
+        // 🎵 猜歌詞遊戲答題偵測
+        var lgSvc2 = _services?.GetService<LyricsGameService>();
+        if (lgSvc2 != null && lgSvc2.HasActiveGame(message.Channel.Id) && !message.Content.StartsWith("/"))
+        {
+            var gameMsgId = lgSvc2.GetGameMessageId(message.Channel.Id);
+            var (correct, revealEmb, nextComp) = lgSvc2.CheckAnswer(message.Channel.Id, message.Content);
+            if (correct && revealEmb != null)
+            {
+                try { await userMessage.AddReactionAsync(new Emoji("✅")); } catch { }
+                try
+                {
+                    var gameMsg = await message.Channel.GetMessageAsync(gameMsgId) as IUserMessage;
+                    if (gameMsg != null)
+                        await gameMsg.ModifyAsync(m => { m.Embed = revealEmb; m.Components = nextComp?.Build(); });
+                }
+                catch { }
             }
         }
 

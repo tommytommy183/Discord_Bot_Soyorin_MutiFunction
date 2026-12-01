@@ -54,9 +54,10 @@ namespace MusicBot2.SlahCommands
         private readonly FreeDuelService _freeDuelSvc;
         private readonly LOLService _lolService;
         private readonly TFTService _tftService;
+        private readonly LyricsGameService _lyricsGameService;
         private readonly System.Net.Http.HttpClient _httpClient = new();
 
-        public SlashCommandHandler(Program program, WordGuessingService wordService, MineGameService mineGameService, ElevenLabsService elevenLabsService, OldMaidService oldMaidService, RubiksCubeService rubiksCubeService, GoogleAIStudioService googleAIStudioService, OpenRouterService openRouterService, RVC_Service rVC_Service, SetTextService setTextService, Game2048Service game2048Service, Game1A2BService game1A2BService, Pick2Service pick2Service, JikanAnimeService animeService, PokeService pokeService, PokeGameService pokeGameService, ValorantService valorantService, TRPGService trpgService, LyrisService lyrisService, LyricsDisplayService lyricsDisplayService, UselessApiService uselessApiService, NekoBotService nekoBotService, WaifuImService waifuImService, WaifuPicsService waifuPicsService, AIImageService aiImageService, GroqWhisperService groqWhisperService, FishAudioService fishAudioService, PokeTowerService pokeTowerService, FgoGuessService fgoGuessService, HolyGrailTowerService holyGrailTowerService, YgoDuelService ygoService, FreeDuelService freeDuelService, LOLService lolService, TFTService tftService)
+        public SlashCommandHandler(Program program, WordGuessingService wordService, MineGameService mineGameService, ElevenLabsService elevenLabsService, OldMaidService oldMaidService, RubiksCubeService rubiksCubeService, GoogleAIStudioService googleAIStudioService, OpenRouterService openRouterService, RVC_Service rVC_Service, SetTextService setTextService, Game2048Service game2048Service, Game1A2BService game1A2BService, Pick2Service pick2Service, JikanAnimeService animeService, PokeService pokeService, PokeGameService pokeGameService, ValorantService valorantService, TRPGService trpgService, LyrisService lyrisService, LyricsDisplayService lyricsDisplayService, UselessApiService uselessApiService, NekoBotService nekoBotService, WaifuImService waifuImService, WaifuPicsService waifuPicsService, AIImageService aiImageService, GroqWhisperService groqWhisperService, FishAudioService fishAudioService, PokeTowerService pokeTowerService, FgoGuessService fgoGuessService, HolyGrailTowerService holyGrailTowerService, YgoDuelService ygoService, FreeDuelService freeDuelService, LOLService lolService, TFTService tftService, LyricsGameService lyricsGameService)
         {
             _program = program;
             _wordService = wordService;
@@ -92,6 +93,7 @@ namespace MusicBot2.SlahCommands
             _freeDuelSvc = freeDuelService;
             _lolService = lolService;
             _tftService = tftService;
+            _lyricsGameService = lyricsGameService;
         }
         #region 音樂撥放相關 > 先拿掉，要撥放音樂用$$就好
         //[SlashCommand("播放音樂", "播放音樂")]
@@ -613,6 +615,35 @@ namespace MusicBot2.SlahCommands
         #endregion
 
         #region 殘酷二選一
+        [SlashCommand("猜歌詞", "根據歌詞片段猜歌名的遊戲，每頻道限一局")]
+        public async Task LyricsGameAsync(
+            [Choice("English", "english"), Choice("日文 J-pop", "jpop"), Choice("日文 動漫歌", "anime"),
+             Choice("國語", "mandarin"), Choice("隨機", "random")]
+            [Summary("語言類型", "歌曲語言 / 類型")] string lang = "random",
+            [Choice("60-80年代", "6080"), Choice("90年代", "90s"), Choice("00年代", "00s"),
+             Choice("10年代", "10s"), Choice("20年代", "20s"), Choice("隨機", "random")]
+            [Summary("時代", "歌曲年代")] string era = "random")
+        {
+            await DeferAsync();
+            var channelId = Context.Channel.Id;
+
+            if (_lyricsGameService.HasActiveGame(channelId))
+            {
+                await FollowupAsync("❌ 這個頻道已有一局猜歌詞遊戲進行中，請等待結束後再開始！", ephemeral: true);
+                return;
+            }
+
+            var (embed, comp, error) = await _lyricsGameService.PrepareGameAsync(channelId, lang, era);
+            if (error != null)
+            {
+                await FollowupAsync($"❌ {error}", ephemeral: true);
+                return;
+            }
+
+            var msg = await FollowupAsync(embed: embed, components: comp?.Build());
+            _lyricsGameService.StartTimer(channelId, msg.Id, Context.Channel);
+        }
+
         [SlashCommand("查詢殘酷二選一可用題目", "查詢2pick.app上的題目，可用ID開啟遊戲")]
         public async Task Pick2SearchAsync(
             [Summary("關鍵字", "搜尋關鍵字（可空白顯示本週熱門）")] string keyword = "")
