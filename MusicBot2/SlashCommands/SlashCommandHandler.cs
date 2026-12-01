@@ -621,9 +621,7 @@ namespace MusicBot2.SlahCommands
              Choice("國語", "mandarin"), Choice("隨機", "random")]
             [Summary("語言類型", "歌曲語言")] string lang = "random",
             [Choice("簡單 (top 25)", "easy"), Choice("普通 (top 50)", "normal"), Choice("困難 (全部)", "hard")]
-            [Summary("難度", "簡單＝知名歌曲較多，困難＝冷門歌也會出")] string difficulty = "normal",
-            [Choice("依歌手", "artist"), Choice("依排名", "chart")]
-            [Summary("模式", "依歌手＝從歌手清單隨機，依排名＝Last.fm 全球排行榜")] string mode = "artist")
+            [Summary("難度", "簡單＝知名歌曲較多，困難＝冷門歌也會出")] string difficulty = "normal")
         {
             await DeferAsync();
             var channelId = Context.Channel.Id;
@@ -634,7 +632,35 @@ namespace MusicBot2.SlahCommands
                 return;
             }
 
-            var (embed, comp, error) = await _lyricsGameService.PrepareGameAsync(channelId, lang, difficulty, mode);
+            var (embed, comp, error) = await _lyricsGameService.PrepareGameAsync(channelId, lang, difficulty, "artist");
+            if (error != null)
+            {
+                await FollowupAsync($"❌ {error}", ephemeral: true);
+                return;
+            }
+
+            var msg = await FollowupAsync(embed: embed, components: comp?.Build());
+            _lyricsGameService.StartTimer(channelId, msg.Id, Context.Channel);
+        }
+
+        [SlashCommand("猜排行歌詞", "從 Last.fm 排行榜隨機抽歌猜歌詞，每頻道限一局")]
+        public async Task LyricsGameChartAsync(
+            [Choice("English", "english"), Choice("日文 (j-pop)", "jpop"),
+             Choice("國語 (mandopop)", "mandarin"), Choice("隨機", "random")]
+            [Summary("語言類型", "歌曲語言")] string lang = "random",
+            [Choice("簡單 (top 25)", "easy"), Choice("普通 (top 50)", "normal"), Choice("困難 (全部 200)", "hard")]
+            [Summary("難度", "簡單＝排行前段，困難＝完整排行榜")] string difficulty = "normal")
+        {
+            await DeferAsync();
+            var channelId = Context.Channel.Id;
+
+            if (_lyricsGameService.HasActiveGame(channelId))
+            {
+                await FollowupAsync("❌ 這個頻道已有一局猜歌詞遊戲進行中，請等待結束後再開始！", ephemeral: true);
+                return;
+            }
+
+            var (embed, comp, error) = await _lyricsGameService.PrepareGameAsync(channelId, lang, difficulty, "chart");
             if (error != null)
             {
                 await FollowupAsync($"❌ {error}", ephemeral: true);

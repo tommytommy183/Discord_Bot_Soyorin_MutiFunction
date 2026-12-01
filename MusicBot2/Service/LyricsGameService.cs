@@ -217,7 +217,7 @@ namespace MusicBot2.Service
 
             if (mode == "chart")
             {
-                var chartSongs = await GetChartTopSongsAsync(difficulty);
+                var chartSongs = await GetChartTopSongsAsync(difficulty, effectiveLang);
                 foreach (var (chartArtist, chartTitle) in chartSongs.OrderBy(_ => rng.Next()).Take(20))
                 {
                     var lyrics = await FetchLyricsAsync(chartArtist, chartTitle, effectiveLang);
@@ -383,16 +383,20 @@ namespace MusicBot2.Service
             catch { }
         }
 
-        // ── Last.fm chart.getTopTracks ────────────────────────────────
-        // difficulty: easy=25, normal=50, hard=200
-        private async Task<List<(string artist, string title)>> GetChartTopSongsAsync(string difficulty = "normal")
+        // ── Last.fm chart/geo.getTopTracks ───────────────────────────
+        // difficulty: easy=25, normal=50, hard=200；lang 決定使用哪個排行榜
+        private async Task<List<(string artist, string title)>> GetChartTopSongsAsync(string difficulty = "normal", string lang = "english")
         {
             if (string.IsNullOrEmpty(_lastFmKey)) return new List<(string, string)>();
             int limit = difficulty switch { "easy" => 25, "hard" => 200, _ => 50 };
             try
             {
-                var url = $"https://ws.audioscrobbler.com/2.0/?method=chart.gettoptracks" +
-                          $"&api_key={_lastFmKey}&format=json&limit={limit}";
+                string url = lang switch
+                {
+                    "jpop"     => $"https://ws.audioscrobbler.com/2.0/?method=tag.gettoptracks&tag=j-pop&api_key={_lastFmKey}&format=json&limit={limit}",
+                    "mandarin" => $"https://ws.audioscrobbler.com/2.0/?method=tag.gettoptracks&tag=mandopop&api_key={_lastFmKey}&format=json&limit={limit}",
+                    _          => $"https://ws.audioscrobbler.com/2.0/?method=chart.gettoptracks&api_key={_lastFmKey}&format=json&limit={limit}",
+                };
                 var json = await _http.GetStringAsync(url);
                 var root = JObject.Parse(json);
                 var tracks = root["tracks"]?["track"] as JArray;
