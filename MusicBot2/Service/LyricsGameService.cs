@@ -215,21 +215,27 @@ namespace MusicBot2.Service
 
             var rng = new Random();
 
+            Console.WriteLine($"[LyricsGame] PrepareGameAsync start | mode={mode} lang={lang} effectiveLang={effectiveLang} difficulty={difficulty}");
+
             if (mode == "chart")
             {
                 var chartSongs = await GetChartTopSongsAsync(difficulty, effectiveLang);
-                foreach (var (chartArtist, chartTitle) in chartSongs.OrderBy(_ => rng.Next()).Take(20))
+                Console.WriteLine($"[LyricsGame] chart tag songs fetched: {chartSongs.Count}");
+                var chartCandidates = chartSongs.OrderBy(_ => rng.Next()).Take(20).ToList();
+                foreach (var (chartArtist, chartTitle) in chartCandidates)
                 {
+                    Console.WriteLine($"[LyricsGame] chart try: {chartArtist} - {chartTitle}");
                     var lyrics = await FetchLyricsAsync(chartArtist, chartTitle, effectiveLang);
-                    if (string.IsNullOrWhiteSpace(lyrics)) continue;
+                    if (string.IsNullOrWhiteSpace(lyrics)) { Console.WriteLine($"[LyricsGame]   → no lyrics"); continue; }
 
                     var lines = lyrics
                         .Split('\n')
                         .Select(l => l.Trim())
                         .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
                         .ToList();
-                    if (lines.Count < 6) continue;
+                    if (lines.Count < 6) { Console.WriteLine($"[LyricsGame]   → lyrics too short ({lines.Count} lines)"); continue; }
 
+                    Console.WriteLine($"[LyricsGame] chart success: {chartArtist} - {chartTitle} ({lines.Count} lines)");
                     var state = new LyricsGameState
                     {
                         ChannelId        = channelId,
@@ -250,30 +256,34 @@ namespace MusicBot2.Service
                     var (emb, comp) = BuildGameEmbed(state);
                     return (emb, comp, null);
                 }
+                Console.WriteLine($"[LyricsGame] chart mode failed after trying {chartCandidates.Count} songs");
                 return (null, null, "這次找不到合適的歌詞，請再試一次");
             }
 
             // ── 依歌手模式（預設）──
             var pool = await GetArtistListAsync(effectiveLang);
+            Console.WriteLine($"[LyricsGame] artist pool size: {pool.Count} (lang={effectiveLang})");
             var shuffled = pool.OrderBy(_ => rng.Next()).Take(5).ToList();
 
             foreach (var artist in shuffled)
             {
                 var songs = await GetArtistTopSongsAsync(artist.Lfm, difficulty);
+                Console.WriteLine($"[LyricsGame] artist={artist.Lfm} songs={songs.Count}");
                 if (songs.Count == 0) continue;
 
                 foreach (var title in songs.OrderBy(_ => rng.Next()))
                 {
                     var lyrics = await FetchLyricsAsync(artist.Lfm, title, effectiveLang);
-                    if (string.IsNullOrWhiteSpace(lyrics)) continue;
+                    if (string.IsNullOrWhiteSpace(lyrics)) { Console.WriteLine($"[LyricsGame]   → {title}: no lyrics"); continue; }
 
                     var lines = lyrics
                         .Split('\n')
                         .Select(l => l.Trim())
                         .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
                         .ToList();
-                    if (lines.Count < 6) continue;
+                    if (lines.Count < 6) { Console.WriteLine($"[LyricsGame]   → {title}: too short ({lines.Count} lines)"); continue; }
 
+                    Console.WriteLine($"[LyricsGame] artist success: {artist.Lfm} - {title} ({lines.Count} lines)");
                     var state = new LyricsGameState
                     {
                         ChannelId        = channelId,
@@ -295,6 +305,7 @@ namespace MusicBot2.Service
                     return (emb, comp, null);
                 }
             }
+            Console.WriteLine($"[LyricsGame] artist mode failed after trying {shuffled.Count} artists");
             return (null, null, "這次找不到合適的歌詞，請再試一次");
         }
 
@@ -394,11 +405,11 @@ namespace MusicBot2.Service
 
         private async Task<List<(string artist, string title)>> GetChartTopSongsAsync(string difficulty = "normal", string lang = "english")
         {
-            if (string.IsNullOrEmpty(_lastFmKey)) return new List<(string, string)>();
-            // hard 模式只取 100，超過容易出現冷門歌
+            if (string.IsNullOrEmpty(_lastFmKey)) { Console.WriteLine("[LyricsGame] GetChartTopSongsAsync: _lastFmKey is empty"); return new List<(string, string)>(); }
             int limit = difficulty switch { "easy" => 25, "hard" => 100, _ => 50 };
             var tags = TagPools.TryGetValue(lang, out var t) ? t : TagPools["english"];
             var tag = tags[new Random().Next(tags.Length)];
+            Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync tag={tag} limit={limit}");
             try
             {
                 var url = $"https://ws.audioscrobbler.com/2.0/?method=tag.gettoptracks" +
@@ -407,16 +418,18 @@ namespace MusicBot2.Service
                 var json = await _http.GetStringAsync(url);
                 var root = JObject.Parse(json);
                 var tracks = root["tracks"]?["track"] as JArray;
-                if (tracks == null || tracks.Count == 0) return new List<(string, string)>();
+                if (tracks == null || tracks.Count == 0) { Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync: no tracks returned for tag={tag}"); return new List<(string, string)>(); }
 
-                return tracks
+                var result = tracks
                     .Select(t2 => (
                         artist: t2["artist"]?["name"]?.ToString() ?? "",
                         title: CleanTitle(t2["name"]?.ToString() ?? "")))
                     .Where(x => !string.IsNullOrWhiteSpace(x.artist) && !string.IsNullOrWhiteSpace(x.title))
                     .ToList();
+                Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync: {result.Count} tracks for tag={tag}");
+                return result;
             }
-            catch { return new List<(string, string)>(); }
+            catch (Exception ex) { Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync exception: {ex.Message}"); return new List<(string, string)>(); }
         }
 
         // ── Last.fm artist.getTopTracks ───────────────────────────────
@@ -458,7 +471,9 @@ namespace MusicBot2.Service
                           $"?artist_name={Uri.EscapeDataString(artist)}" +
                           $"&track_name={Uri.EscapeDataString(title)}";
                 var json = await _http.GetStringAsync(url);
-                var candidates = JArray.Parse(json).Take(8).ToList();
+                var allCandidates = JArray.Parse(json);
+                Console.WriteLine($"[LyricsGame] FetchLyricsAsync artist={artist} title={title} → {allCandidates.Count} candidates");
+                var candidates = allCandidates.Take(8).ToList();
 
                 // 依語言排序：jpop/mandarin 優先選含 CJK 字符的歌詞，english 優先選無 CJK
                 bool preferCjk = lang == "jpop" || lang == "mandarin";
