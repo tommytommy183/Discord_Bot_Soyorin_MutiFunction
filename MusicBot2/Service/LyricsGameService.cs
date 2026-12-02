@@ -18,7 +18,6 @@ namespace MusicBot2.Service
     public class LyricsGameService
     {
         private readonly HttpClient _http;
-        private readonly string _lastFmKey;
         private readonly IDatabase _redisDb;
         private readonly bool _useRedis;
 
@@ -129,7 +128,6 @@ namespace MusicBot2.Service
         {
             _http = new HttpClient();
             _http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "DiscordBot-Soyo/1.0");
-            _lastFmKey = config["LastFm:ApiKey"] ?? "";
 
             if (redisConn != null)
             {
@@ -394,72 +392,81 @@ namespace MusicBot2.Service
             catch { }
         }
 
-        // ── Last.fm tag.getTopTracks ──────────────────────────────────
-        // 每個語言有多個 tag，每次隨機選一個；hard 模式 cap 100（再高容易出冷門歌）
-        private static readonly Dictionary<string, string[]> TagPools = new()
+        // ── iTunes RSS 排行榜（依國家對應語言）────────────────────────────
+        private static readonly Dictionary<string, string[]> CountryPools = new()
         {
-            ["english"]  = new[] { "pop", "rock", "r&b" },
-            ["jpop"]     = new[] { "j-pop" },      // anime tag 只有 35 首且第一名是冷門老歌，不用
-            ["mandarin"] = new[] { "mandopop", "cantopop" },
+            ["english"]  = new[] { "us", "gb" },
+            ["jpop"]     = new[] { "jp" },
+            ["mandarin"] = new[] { "tw", "hk" },
         };
 
         private async Task<List<(string artist, string title)>> GetChartTopSongsAsync(string difficulty = "normal", string lang = "english")
         {
-            if (string.IsNullOrEmpty(_lastFmKey)) { Console.WriteLine("[LyricsGame] GetChartTopSongsAsync: _lastFmKey is empty"); return new List<(string, string)>(); }
             int limit = difficulty switch { "easy" => 25, "hard" => 100, _ => 50 };
-            var tags = TagPools.TryGetValue(lang, out var t) ? t : TagPools["english"];
-            var tag = tags[new Random().Next(tags.Length)];
-            Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync tag={tag} limit={limit}");
+            var countries = CountryPools.TryGetValue(lang, out var c) ? c : CountryPools["english"];
+            var country = countries[new Random().Next(countries.Length)];
+            Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync country={country} limit={limit}");
             try
             {
-                var url = $"https://ws.audioscrobbler.com/2.0/?method=tag.gettoptracks" +
-                          $"&tag={Uri.EscapeDataString(tag)}" +
-                          $"&api_key={_lastFmKey}&format=json&limit={limit}";
+                var url = $"https://itunes.apple.com/{country}/rss/topsongs/limit=200/json";
                 var json = await _http.GetStringAsync(url);
                 var root = JObject.Parse(json);
-                var tracks = root["tracks"]?["track"] as JArray;
-                if (tracks == null || tracks.Count == 0) { Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync: no tracks returned for tag={tag}"); return new List<(string, string)>(); }
+                var entries = root["feed"]?["entry"] as JArray;
+                if (entries == null || entries.Count == 0)
+                {
+                    Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync: no entries for country={country}");
+                    return new List<(string, string)>();
+                }
 
-                var result = tracks
-                    .Select(t2 => (
-                        artist: t2["artist"]?["name"]?.ToString() ?? "",
-                        title: CleanTitle(t2["name"]?.ToString() ?? "")))
+                var result = entries
+                    .Take(limit)
+                    .Select(e => (
+                        artist: e["im:artist"]?["label"]?.ToString() ?? "",
+                        title: CleanTitle(e["im:name"]?["label"]?.ToString() ?? "")))
                     .Where(x => !string.IsNullOrWhiteSpace(x.artist) && !string.IsNullOrWhiteSpace(x.title))
                     .ToList();
-                Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync: {result.Count} tracks for tag={tag}");
+                Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync: {result.Count} tracks for country={country}");
                 return result;
             }
             catch (Exception ex) { Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync exception: {ex.Message}"); return new List<(string, string)>(); }
         }
 
-        // ── Last.fm artist.getTopTracks ───────────────────────────────
-        // difficulty: easy=25, normal=50, hard=200（困難不砍池）
+        // ── iTunes Search API（依歌手搜歌）───────────────────────────────
+        // difficulty: easy=25, normal=50, hard=100
         private async Task<List<string>> GetArtistTopSongsAsync(string artistLfm, string difficulty = "normal")
         {
-            if (string.IsNullOrEmpty(_lastFmKey)) return new List<string>();
-            int apiLimit = difficulty switch { "easy" => 25, "hard" => 200, _ => 50 };
+            int limit = difficulty switch { "easy" => 25, "hard" => 100, _ => 50 };
+            Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync artist={artistLfm} limit={limit}");
             try
             {
-                var url = $"https://ws.audioscrobbler.com/2.0/?method=artist.gettoptracks" +
-                          $"&artist={Uri.EscapeDataString(artistLfm)}" +
-                          $"&api_key={_lastFmKey}&format=json&limit={apiLimit}";
+                var url = $"https://itunes.apple.com/search?term={Uri.EscapeDataString(artistLfm)}&entity=song&limit=100&media=music";
                 var json = await _http.GetStringAsync(url);
                 var root = JObject.Parse(json);
-                var tracks = root["toptracks"]?["track"] as JArray;
-                if (tracks == null || tracks.Count == 0) return new List<string>();
+                var results = root["results"] as JArray;
+                if (results == null || results.Count == 0)
+                {
+                    Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync: no results for {artistLfm}");
+                    return new List<string>();
+                }
 
-                var titles = tracks
-                    .Select(t => t["name"]?.ToString() ?? "")
+                // 過濾：artistName 包含搜尋詞的任意一個字（處理合唱）
+                var artistWords = artistLfm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                var titles = results
+                    .Where(r =>
+                    {
+                        var artistName = r["artistName"]?.ToString() ?? "";
+                        return artistWords.Any(w => artistName.Contains(w, StringComparison.OrdinalIgnoreCase));
+                    })
+                    .Select(r => CleanTitle(r["trackName"]?.ToString() ?? ""))
                     .Where(t => !string.IsNullOrWhiteSpace(t))
-                    .Select(CleanTitle)
-                    .Distinct()
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(limit)
                     .ToList();
 
-                if (difficulty == "hard") return titles;
-                int take = titles.Count >= apiLimit ? apiLimit : (int)Math.Ceiling(titles.Count / 2.0);
-                return titles.Take(take).ToList();
+                Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync: {titles.Count} songs for {artistLfm}");
+                return titles;
             }
-            catch { return new List<string>(); }
+            catch (Exception ex) { Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync exception ({artistLfm}): {ex.Message}"); return new List<string>(); }
         }
 
         // ── lrclib.net ───────────────────────────────────────────────
