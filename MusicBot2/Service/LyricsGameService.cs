@@ -383,29 +383,36 @@ namespace MusicBot2.Service
             catch { }
         }
 
-        // ── Last.fm chart/geo.getTopTracks ───────────────────────────
-        // difficulty: easy=25, normal=50, hard=200；lang 決定使用哪個排行榜
+        // ── Last.fm tag.getTopTracks ──────────────────────────────────
+        // 每個語言有多個 tag，每次隨機選一個；hard 模式 cap 100（再高容易出冷門歌）
+        private static readonly Dictionary<string, string[]> TagPools = new()
+        {
+            ["english"]  = new[] { "pop", "rock", "r&b" },
+            ["jpop"]     = new[] { "j-pop" },      // anime tag 只有 35 首且第一名是冷門老歌，不用
+            ["mandarin"] = new[] { "mandopop", "cantopop" },
+        };
+
         private async Task<List<(string artist, string title)>> GetChartTopSongsAsync(string difficulty = "normal", string lang = "english")
         {
             if (string.IsNullOrEmpty(_lastFmKey)) return new List<(string, string)>();
-            int limit = difficulty switch { "easy" => 25, "hard" => 200, _ => 50 };
+            // hard 模式只取 100，超過容易出現冷門歌
+            int limit = difficulty switch { "easy" => 25, "hard" => 100, _ => 50 };
+            var tags = TagPools.TryGetValue(lang, out var t) ? t : TagPools["english"];
+            var tag = tags[new Random().Next(tags.Length)];
             try
             {
-                string url = lang switch
-                {
-                    "jpop"     => $"https://ws.audioscrobbler.com/2.0/?method=tag.gettoptracks&tag=j-pop&api_key={_lastFmKey}&format=json&limit={limit}",
-                    "mandarin" => $"https://ws.audioscrobbler.com/2.0/?method=tag.gettoptracks&tag=mandopop&api_key={_lastFmKey}&format=json&limit={limit}",
-                    _          => $"https://ws.audioscrobbler.com/2.0/?method=chart.gettoptracks&api_key={_lastFmKey}&format=json&limit={limit}",
-                };
+                var url = $"https://ws.audioscrobbler.com/2.0/?method=tag.gettoptracks" +
+                          $"&tag={Uri.EscapeDataString(tag)}" +
+                          $"&api_key={_lastFmKey}&format=json&limit={limit}";
                 var json = await _http.GetStringAsync(url);
                 var root = JObject.Parse(json);
                 var tracks = root["tracks"]?["track"] as JArray;
                 if (tracks == null || tracks.Count == 0) return new List<(string, string)>();
 
                 return tracks
-                    .Select(t => (
-                        artist: t["artist"]?["name"]?.ToString() ?? "",
-                        title: CleanTitle(t["name"]?.ToString() ?? "")))
+                    .Select(t2 => (
+                        artist: t2["artist"]?["name"]?.ToString() ?? "",
+                        title: CleanTitle(t2["name"]?.ToString() ?? "")))
                     .Where(x => !string.IsNullOrWhiteSpace(x.artist) && !string.IsNullOrWhiteSpace(x.title))
                     .ToList();
             }
