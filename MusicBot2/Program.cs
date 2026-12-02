@@ -1807,6 +1807,27 @@ public class Program
                         lgSvc.StartTimer(channelId, newMsg.Id, component.Channel);
                     }
                 }
+                else if (cid.StartsWith("lyricsgame_custom_next_"))
+                {
+                    var channelId = ulong.Parse(cid["lyricsgame_custom_next_".Length..]);
+                    var (emb, comp2, err) = await lgSvc.PrepareCustomNextAsync(channelId);
+                    if (err != null)
+                    {
+                        await component.FollowupAsync($"❌ {err}", ephemeral: true);
+                    }
+                    else
+                    {
+                        await component.Message.ModifyAsync(m => { m.Components = new ComponentBuilder().Build(); });
+                        var newMsg = await component.FollowupAsync(embed: emb, components: comp2?.Build());
+                        lgSvc.StartTimer(channelId, newMsg.Id, component.Channel);
+                    }
+                }
+                else if (cid.StartsWith("lyricsgame_custom_clear_"))
+                {
+                    var channelId = ulong.Parse(cid["lyricsgame_custom_clear_".Length..]);
+                    await lgSvc.ClearCustomHistoryAsync(channelId);
+                    await component.FollowupAsync("🗑️ 歌曲紀錄已清除！下一題將從頭開始", ephemeral: true);
+                }
                 else if (cid.StartsWith("lyricsgame_end_"))
                 {
                     var channelId = ulong.Parse(cid["lyricsgame_end_".Length..]);

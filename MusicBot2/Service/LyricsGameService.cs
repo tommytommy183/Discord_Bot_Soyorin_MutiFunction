@@ -23,6 +23,10 @@ namespace MusicBot2.Service
 
         private readonly Dictionary<ulong, LyricsGameState> _activeGames = new();
 
+        // 指定歌手模式：記錄每個頻道的歌手資訊 & 已猜過的歌曲
+        private readonly Dictionary<ulong, (string display, string search)> _lastCustomArtist = new();
+        private readonly Dictionary<string, HashSet<string>> _playedSongsMemory = new();
+
         // Redis key 格式：lyricsgame:artists:{lang}
         // 值：JSON array of ArtistEntry → [{"display":"周杰倫","lfm":"Jay Chou"}, ...]
         private const string RedisArtistKeyPrefix = "lyricsgame:artists:";
@@ -203,6 +207,131 @@ namespace MusicBot2.Service
         public ulong GetGameMessageId(ulong channelId) =>
             _activeGames.TryGetValue(channelId, out var s) ? s.GameMessageId : 0;
 
+        // ── 指定歌手模式 ─────────────────────────────────────────────
+        public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareCustomGameAsync(
+            ulong channelId, string displayName, string searchName)
+        {
+            _lastCustomArtist[channelId] = (displayName, searchName);
+            return await PrepareCustomNextAsync(channelId);
+        }
+
+        public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareCustomNextAsync(ulong channelId)
+        {
+            if (!_lastCustomArtist.TryGetValue(channelId, out var artist))
+                return (null, null, "找不到歌手資訊，請重新使用 /猜指定歌手 指令");
+
+            var (displayName, searchName) = artist;
+            Console.WriteLine($"[LyricsGame] PrepareCustomNextAsync display={displayName} search={searchName}");
+
+            // 用搜尋名與顯示名各查一次，合併去重
+            var songs1 = await GetArtistTopSongsAsync(searchName);
+            var songs2 = !searchName.Equals(displayName, StringComparison.OrdinalIgnoreCase)
+                ? await GetArtistTopSongsAsync(displayName)
+                : new List<string>();
+            var allSongs = songs1.Union(songs2, StringComparer.OrdinalIgnoreCase).ToList();
+
+            Console.WriteLine($"[LyricsGame] custom total songs={allSongs.Count}");
+            if (allSongs.Count == 0)
+                return (null, null, $"找不到 {displayName} 的歌曲，請確認搜尋名稱是否正確");
+
+            var played = await GetPlayedSongsAsync(channelId, searchName);
+            var unplayed = allSongs.Where(t => !played.Contains(t)).ToList();
+            Console.WriteLine($"[LyricsGame] custom played={played.Count} unplayed={unplayed.Count}");
+
+            if (unplayed.Count == 0)
+                return (null, null, $"**{displayName}** 的歌都猜完了！請按 🗑️ 清除紀錄 重新開始");
+
+            var rng = new Random();
+            foreach (var title in unplayed.OrderBy(_ => rng.Next()))
+            {
+                var lyrics = await FetchLyricsAsync(searchName, title);
+                if (string.IsNullOrWhiteSpace(lyrics)) { Console.WriteLine($"[LyricsGame]   → {title}: no lyrics"); continue; }
+
+                var lines = lyrics
+                    .Split('\n')
+                    .Select(l => l.Trim())
+                    .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
+                    .ToList();
+                if (lines.Count < 6) { Console.WriteLine($"[LyricsGame]   → {title}: too short"); continue; }
+
+                await AddPlayedSongAsync(channelId, searchName, title);
+                Console.WriteLine($"[LyricsGame] custom success: {displayName} - {title} ({lines.Count} lines)");
+
+                var state = new LyricsGameState
+                {
+                    ChannelId        = channelId,
+                    GameMessageId    = 0,
+                    ArtistDisplay    = displayName,
+                    ArtistLfm        = searchName,
+                    Title            = title,
+                    LyricsLines      = lines,
+                    CurrentHintLevel = 0,
+                    StartTime        = DateTime.UtcNow,
+                    IsActive         = true,
+                    Lang             = "random",
+                    Difficulty       = "normal",
+                    Mode             = "custom",
+                    TimerCts         = new CancellationTokenSource(),
+                };
+                _activeGames[channelId] = state;
+                var (emb, comp) = BuildGameEmbed(state);
+                return (emb, comp, null);
+            }
+
+            return (null, null, "這次找不到合適的歌詞，請再試一次");
+        }
+
+        public async Task ClearCustomHistoryAsync(ulong channelId)
+        {
+            if (!_lastCustomArtist.TryGetValue(channelId, out var artist)) return;
+            var memKey = $"{channelId}:{artist.search}";
+            _playedSongsMemory.Remove(memKey);
+            if (_useRedis)
+            {
+                try { await _redisDb.KeyDeleteAsync($"lyricsgame:played:{channelId}:{artist.search}"); }
+                catch { }
+            }
+            Console.WriteLine($"[LyricsGame] ClearCustomHistoryAsync channel={channelId} search={artist.search}");
+        }
+
+        public (string displayName, int playedCount) GetCustomStatus(ulong channelId)
+        {
+            if (!_lastCustomArtist.TryGetValue(channelId, out var artist)) return (null, 0);
+            var memKey = $"{channelId}:{artist.search}";
+            var count = _playedSongsMemory.TryGetValue(memKey, out var set) ? set.Count : 0;
+            return (artist.display, count);
+        }
+
+        private async Task<HashSet<string>> GetPlayedSongsAsync(ulong channelId, string searchName)
+        {
+            if (_useRedis)
+            {
+                try
+                {
+                    var members = await _redisDb.SetMembersAsync($"lyricsgame:played:{channelId}:{searchName}");
+                    return new HashSet<string>(members.Select(m => m.ToString()), StringComparer.OrdinalIgnoreCase);
+                }
+                catch { }
+            }
+            var memKey = $"{channelId}:{searchName}";
+            return _playedSongsMemory.TryGetValue(memKey, out var set)
+                ? new HashSet<string>(set, StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        private async Task AddPlayedSongAsync(ulong channelId, string searchName, string title)
+        {
+            var memKey = $"{channelId}:{searchName}";
+            if (!_playedSongsMemory.ContainsKey(memKey))
+                _playedSongsMemory[memKey] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _playedSongsMemory[memKey].Add(title);
+            if (_useRedis)
+            {
+                try { await _redisDb.SetAddAsync($"lyricsgame:played:{channelId}:{searchName}", title); }
+                catch { }
+            }
+        }
+
         // ── 開始遊戲 ─────────────────────────────────────────────────
         public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareGameAsync(
             ulong channelId, string lang, string difficulty = "normal", string mode = "artist")
@@ -232,6 +361,7 @@ namespace MusicBot2.Service
                         .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
                         .ToList();
                     if (lines.Count < 6) { Console.WriteLine($"[LyricsGame]   → lyrics too short ({lines.Count} lines)"); continue; }
+                    if (!IsLyricsLangMatch(lyrics, effectiveLang)) { Console.WriteLine($"[LyricsGame]   → lyrics language mismatch, skip"); continue; }
 
                     Console.WriteLine($"[LyricsGame] chart success: {chartArtist} - {chartTitle} ({lines.Count} lines)");
                     var state = new LyricsGameState
@@ -280,6 +410,7 @@ namespace MusicBot2.Service
                         .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
                         .ToList();
                     if (lines.Count < 6) { Console.WriteLine($"[LyricsGame]   → {title}: too short ({lines.Count} lines)"); continue; }
+                    if (!IsLyricsLangMatch(lyrics, effectiveLang)) { Console.WriteLine($"[LyricsGame]   → {title}: lyrics language mismatch, skip"); continue; }
 
                     Console.WriteLine($"[LyricsGame] artist success: {artist.Lfm} - {title} ({lines.Count} lines)");
                     var state = new LyricsGameState
@@ -324,7 +455,10 @@ namespace MusicBot2.Service
             state.IsActive = false;
             state.TimerCts.Cancel();
             _activeGames.Remove(channelId);
-            return (true, BuildRevealEmbed(state, "🎉 答對了！"), BuildNextComp(channelId, state.Lang, state.Difficulty, state.Mode));
+            var nextComp = state.Mode == "custom"
+                ? BuildCustomNextComp(channelId)
+                : BuildNextComp(channelId, state.Lang, state.Difficulty, state.Mode);
+            return (true, BuildRevealEmbed(state, "🎉 答對了！"), nextComp);
         }
 
         public (Embed embed, ComponentBuilder comp) AdvanceHint(ulong channelId)
@@ -340,7 +474,10 @@ namespace MusicBot2.Service
             state.IsActive = false;
             state.TimerCts.Cancel();
             _activeGames.Remove(channelId);
-            return (BuildRevealEmbed(state, "🏳️ 放棄"), BuildNextComp(channelId, state.Lang, state.Difficulty, state.Mode));
+            var nextComp = state.Mode == "custom"
+                ? BuildCustomNextComp(channelId)
+                : BuildNextComp(channelId, state.Lang, state.Difficulty, state.Mode);
+            return (BuildRevealEmbed(state, "🏳️ 放棄"), nextComp);
         }
 
         public void EndGame(ulong channelId)
@@ -367,9 +504,12 @@ namespace MusicBot2.Service
                     {
                         state.IsActive = false;
                         _activeGames.Remove(state.ChannelId);
+                        var timeoutComp = state.Mode == "custom"
+                            ? BuildCustomNextComp(state.ChannelId)
+                            : BuildNextComp(state.ChannelId, state.Lang, state.Difficulty, state.Mode);
                         await UpdateMessageAsync(channel, state.GameMessageId,
                             BuildRevealEmbed(state, "⏰ 時間到！"),
-                            BuildNextComp(state.ChannelId, state.Lang, state.Difficulty, state.Mode));
+                            timeoutComp);
                     }
                     else
                     {
@@ -510,6 +650,16 @@ namespace MusicBot2.Service
             catch { return null; }
         }
 
+        // 驗證歌詞語言與模式相符：jpop/mandarin 要求 CJK 比例 >= 10%，english 不限
+        private static bool IsLyricsLangMatch(string lyrics, string lang)
+        {
+            if (lang != "jpop" && lang != "mandarin") return true;
+            var nonSpace = lyrics.Where(c => !char.IsWhiteSpace(c)).ToList();
+            if (nonSpace.Count == 0) return false;
+            int cjk = nonSpace.Count(c => c >= 0x3040 && c <= 0x9FFF);
+            return (double)cjk / nonSpace.Count >= 0.10;
+        }
+
         // ── Embed ────────────────────────────────────────────────────
         private static (Embed embed, ComponentBuilder comp) BuildGameEmbed(LyricsGameState state)
         {
@@ -581,6 +731,12 @@ namespace MusicBot2.Service
         private static ComponentBuilder BuildNextComp(ulong channelId, string lang, string difficulty, string mode = "artist") =>
             new ComponentBuilder()
                 .WithButton("▶️ 繼續下一題", $"lyricsgame_next_{channelId}_{lang}_{difficulty}_{mode}", ButtonStyle.Success)
+                .WithButton("⏹️ 結束遊戲", $"lyricsgame_end_{channelId}", ButtonStyle.Secondary);
+
+        private static ComponentBuilder BuildCustomNextComp(ulong channelId) =>
+            new ComponentBuilder()
+                .WithButton("▶️ 繼續下一題", $"lyricsgame_custom_next_{channelId}", ButtonStyle.Success)
+                .WithButton("🗑️ 清除紀錄", $"lyricsgame_custom_clear_{channelId}", ButtonStyle.Secondary)
                 .WithButton("⏹️ 結束遊戲", $"lyricsgame_end_{channelId}", ButtonStyle.Secondary);
 
         private static string ExtractSnippet(List<string> lines, int count)
