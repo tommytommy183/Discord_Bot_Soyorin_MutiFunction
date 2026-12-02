@@ -775,16 +775,20 @@ namespace MusicBot2.Service
             return sb.ToString();
         }
 
-        // 移除版本後綴，例如 "NIGHT DANCER - Yaffle Holiday Remix - Spotify Singles" → "NIGHT DANCER"
+        // 移除版本後綴、OST 備註等多餘資訊
         private static string CleanTitle(string title)
         {
-            // 移除 " - <含關鍵字>" 後綴（可重複）
+            // 移除 OST / 劇集備註，如 "(TVBS連續劇【遺憾拼圖】片尾曲)" "(From 電影XXX)" "(Original Soundtrack)"
+            title = Regex.Replace(title,
+                @"\s*[\(（][^)）]*(?:連續劇|電視劇|電影|片尾曲|片頭曲|主題曲|插曲|配樂|O\.?S\.?T\.?|soundtrack|motion\s+picture|from\s+[""「《\w]|theme\s+from)[^)）]*[\)）]",
+                "", RegexOptions.IgnoreCase).Trim();
+            // 移除 " - <含關鍵字>" 後綴（可重複），如 "Song - Remix" "Song - Spotify Singles"
             title = Regex.Replace(title,
                 @"\s*[-–]\s*[^-–]*(?:remix|mix|edit|live|acoustic|version|remaster|spotify|radio|feat\.?|cover)[^\-–]*.*$",
                 "", RegexOptions.IgnoreCase).Trim();
             // 移除括號版本後綴，例如 "(Taylor's Version)" "(feat. ...)"
             title = Regex.Replace(title,
-                @"\s*\([^)]*(?:remix|mix|edit|live|acoustic|version|remaster|feat\.?)[^)]*\)",
+                @"\s*[\(（][^)）]*(?:remix|mix|edit|live|acoustic|version|remaster|feat\.?)[\（）]*[^)）]*[\)）]",
                 "", RegexOptions.IgnoreCase).Trim();
             return title;
         }
