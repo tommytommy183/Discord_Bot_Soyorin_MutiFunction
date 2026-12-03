@@ -244,7 +244,7 @@ namespace MusicBot2.Service
             var rng = new Random();
             foreach (var title in unplayed.OrderBy(_ => rng.Next()))
             {
-                var lyrics = await FetchLyricsAsync(searchName, title);
+                var (lyrics, canonTitle) = await FetchLyricsAsync(searchName, title);
                 if (string.IsNullOrWhiteSpace(lyrics)) { Console.WriteLine($"[LyricsGame]   → {title}: no lyrics"); continue; }
 
                 var lines = lyrics
@@ -254,8 +254,9 @@ namespace MusicBot2.Service
                     .ToList();
                 if (lines.Count < 6) { Console.WriteLine($"[LyricsGame]   → {title}: too short"); continue; }
 
-                await AddPlayedSongAsync(channelId, searchName, title);
-                Console.WriteLine($"[LyricsGame] custom success: {displayName} - {title} ({lines.Count} lines)");
+                var finalTitle = canonTitle ?? title;
+                await AddPlayedSongAsync(channelId, searchName, title); // 以 iTunes title 記錄（避免重複查同首歌）
+                Console.WriteLine($"[LyricsGame] custom success: {displayName} - {finalTitle} ({lines.Count} lines)");
 
                 var state = new LyricsGameState
                 {
@@ -263,7 +264,7 @@ namespace MusicBot2.Service
                     GameMessageId    = 0,
                     ArtistDisplay    = displayName,
                     ArtistLfm        = searchName,
-                    Title            = title,
+                    Title            = finalTitle,
                     LyricsLines      = lines,
                     CurrentHintLevel = 0,
                     StartTime        = DateTime.UtcNow,
@@ -352,7 +353,7 @@ namespace MusicBot2.Service
                 foreach (var (chartArtist, chartTitle) in chartCandidates)
                 {
                     Console.WriteLine($"[LyricsGame] chart try: {chartArtist} - {chartTitle}");
-                    var lyrics = await FetchLyricsAsync(chartArtist, chartTitle, effectiveLang);
+                    var (lyrics, canonTitle) = await FetchLyricsAsync(chartArtist, chartTitle, effectiveLang);
                     if (string.IsNullOrWhiteSpace(lyrics)) { Console.WriteLine($"[LyricsGame]   → no lyrics"); continue; }
 
                     var lines = lyrics
@@ -363,14 +364,15 @@ namespace MusicBot2.Service
                     if (lines.Count < 6) { Console.WriteLine($"[LyricsGame]   → lyrics too short ({lines.Count} lines)"); continue; }
                     if (!IsLyricsLangMatch(lyrics, effectiveLang)) { Console.WriteLine($"[LyricsGame]   → lyrics language mismatch, skip"); continue; }
 
-                    Console.WriteLine($"[LyricsGame] chart success: {chartArtist} - {chartTitle} ({lines.Count} lines)");
+                    var finalTitle = canonTitle ?? chartTitle;
+                    Console.WriteLine($"[LyricsGame] chart success: {chartArtist} - {finalTitle} ({lines.Count} lines)");
                     var state = new LyricsGameState
                     {
                         ChannelId        = channelId,
                         GameMessageId    = 0,
                         ArtistDisplay    = chartArtist,
                         ArtistLfm        = chartArtist,
-                        Title            = chartTitle,
+                        Title            = finalTitle,
                         LyricsLines      = lines,
                         CurrentHintLevel = 0,
                         StartTime        = DateTime.UtcNow,
@@ -401,7 +403,7 @@ namespace MusicBot2.Service
 
                 foreach (var title in songs.OrderBy(_ => rng.Next()))
                 {
-                    var lyrics = await FetchLyricsAsync(artist.Lfm, title, effectiveLang);
+                    var (lyrics, canonTitle) = await FetchLyricsAsync(artist.Lfm, title, effectiveLang);
                     if (string.IsNullOrWhiteSpace(lyrics)) { Console.WriteLine($"[LyricsGame]   → {title}: no lyrics"); continue; }
 
                     var lines = lyrics
@@ -412,14 +414,15 @@ namespace MusicBot2.Service
                     if (lines.Count < 6) { Console.WriteLine($"[LyricsGame]   → {title}: too short ({lines.Count} lines)"); continue; }
                     if (!IsLyricsLangMatch(lyrics, effectiveLang)) { Console.WriteLine($"[LyricsGame]   → {title}: lyrics language mismatch, skip"); continue; }
 
-                    Console.WriteLine($"[LyricsGame] artist success: {artist.Lfm} - {title} ({lines.Count} lines)");
+                    var finalTitle = canonTitle ?? title;
+                    Console.WriteLine($"[LyricsGame] artist success: {artist.Lfm} - {finalTitle} ({lines.Count} lines)");
                     var state = new LyricsGameState
                     {
                         ChannelId        = channelId,
                         GameMessageId    = 0,
                         ArtistDisplay    = artist.Display,
                         ArtistLfm        = artist.Lfm,
-                        Title            = title,
+                        Title            = finalTitle,
                         LyricsLines      = lines,
                         CurrentHintLevel = 0,
                         StartTime        = DateTime.UtcNow,
@@ -610,7 +613,8 @@ namespace MusicBot2.Service
         }
 
         // ── lrclib.net ───────────────────────────────────────────────
-        private async Task<string> FetchLyricsAsync(string artist, string title, string lang = "")
+        // 回傳 (歌詞, lrclib 的正規 trackName)；找不到時兩者都是 null
+        private async Task<(string lyrics, string canonTitle)> FetchLyricsAsync(string artist, string title, string lang = "")
         {
             try
             {
@@ -638,16 +642,19 @@ namespace MusicBot2.Service
 
                 foreach (var r in candidates)
                 {
+                    var canonTitle = CleanTitle(r["trackName"]?.ToString() ?? "");
                     var plain = r["plainLyrics"]?.ToString();
-                    if (!string.IsNullOrWhiteSpace(plain)) return plain;
+                    if (!string.IsNullOrWhiteSpace(plain))
+                        return (plain, string.IsNullOrWhiteSpace(canonTitle) ? null : canonTitle);
 
                     var synced = r["syncedLyrics"]?.ToString();
                     if (!string.IsNullOrWhiteSpace(synced))
-                        return Regex.Replace(synced, @"\[\d{2}:\d{2}\.\d+\]\s*", "").Trim();
+                        return (Regex.Replace(synced, @"\[\d{2}:\d{2}\.\d+\]\s*", "").Trim(),
+                                string.IsNullOrWhiteSpace(canonTitle) ? null : canonTitle);
                 }
-                return null;
+                return (null, null);
             }
-            catch { return null; }
+            catch { return (null, null); }
         }
 
         // 驗證歌詞語言與模式相符：jpop/mandarin 要求 CJK 比例 >= 10%，english 不限
@@ -782,6 +789,13 @@ namespace MusicBot2.Service
             title = Regex.Replace(title,
                 @"\s*[\(（][^)）]*(?:連續劇|電視劇|電影|片尾曲|片頭曲|主題曲|插曲|配樂|O\.?S\.?T\.?|soundtrack|motion\s+picture|from\s+[""「《\w]|theme\s+from)[^)）]*[\)）]",
                 "", RegexOptions.IgnoreCase).Trim();
+            // 移除中文演唱版本備註，如 "(無與倫比演唱會對唱版)" "(日語版)" "(現場版)"；凡括號內含演唱會或以「版」結尾
+            title = Regex.Replace(title,
+                @"\s*[\(（][^)）]*(?:演唱會|現場|翻唱|改編|對唱|合唱)[^)）]*[\)）]",
+                "", RegexOptions.IgnoreCase).Trim();
+            title = Regex.Replace(title,
+                @"\s*[\(（][^)）]*版[\)）]",
+                "").Trim();
             // 移除 " - <含關鍵字>" 後綴（可重複），如 "Song - Remix" "Song - Spotify Singles"
             title = Regex.Replace(title,
                 @"\s*[-–]\s*[^-–]*(?:remix|mix|edit|live|acoustic|version|remaster|spotify|radio|feat\.?|cover)[^\-–]*.*$",
@@ -793,10 +807,31 @@ namespace MusicBot2.Service
             return title;
         }
 
+        // 簡體→繁體常用字對照（用於答題比對，讓玩家輸入兩種都能算對）
+        private static readonly (char s, char t)[] S2T =
+        {
+            ('双','雙'),('爱','愛'),('来','來'),('过','過'),('给','給'),('时','時'),
+            ('长','長'),('东','東'),('离','離'),('忆','憶'),('乐','樂'),('语','語'),
+            ('号','號'),('场','場'),('万','萬'),('儿','兒'),('实','實'),('话','話'),
+            ('变','變'),('结','結'),('节','節'),('传','傳'),('续','續'),('总','總'),
+            ('单','單'),('无','無'),('还','還'),('声','聲'),('谁','誰'),('远','遠'),
+            ('阳','陽'),('风','風'),('丽','麗'),('华','華'),('让','讓'),('这','這'),
+            ('们','們'),('么','麼'),('为','為'),('说','說'),('从','從'),('红','紅'),
+            ('绿','綠'),('蓝','藍'),('头','頭'),('里','裡'),('间','間'),('样','樣'),
+            ('边','邊'),('动','動'),('梦','夢'),('难','難'),('哭','哭'),('终','終'),
+        };
+
+        private static string NormalizeChinese(string s)
+        {
+            var sb = new System.Text.StringBuilder(s);
+            foreach (var (simp, trad) in S2T) sb.Replace(simp, trad);
+            return sb.ToString();
+        }
+
         private static bool IsCorrectAnswer(string input, string title)
         {
             static string Norm(string s) =>
-                Regex.Replace(s.ToLowerInvariant(),
+                Regex.Replace(NormalizeChinese(s.ToLowerInvariant()),
                     @"[\s\p{P}　，。！？、…·•・ー～『』「」【】《》〈〉]+", "");
 
             var ni = Norm(input);
