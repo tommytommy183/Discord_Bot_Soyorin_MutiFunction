@@ -336,7 +336,8 @@ hotaru,汐見蛍,
 natsume,伊沢なつめ,
 nagi,琴平凪,
 mahoro,浜崎まほろ,
-houka,和泉朋花
+houka,和泉朋花,
+femme,法姆蘇爾
 
 ●性格細節
 

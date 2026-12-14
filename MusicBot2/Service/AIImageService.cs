@@ -54,7 +54,7 @@ namespace MusicBot2.Service
             { "nori","nori.png"},
             { "fibi","fibi.png"},
             { "nuonuo","nuonuo.png"},
-            { "fishbone","fishbone.png"},
+            { "femme","femme.png"},
         };
 
         // 角色 key → 英文外觀描述（fallback 純文字產圖用）
@@ -116,8 +116,7 @@ namespace MusicBot2.Service
 
             { "nuonuo", "chibi proportions with a large round head, pale mint-green bob with blunt bangs and wavy shoulder-length side locks, heavy-lidded pale blue eyes with soft pink cheek blush, white top with red ribbon accents and a large red chest bow, red arm sleeves with lighter bands" },
 
-            { "fishbone", "light honey-blonde shoulder-length layered hair with wispy bangs and a small side hair clip, large light blue-gray eyes with long lashes, oversized muted lavender ribbed turtleneck sweater with dropped shoulders, dark charcoal pleated mini skirt, opaque black tights and brown loafers" }
-        };
+            {  "femme", "long voluminous pastel pink hair with straight blunt bangs and a distinctive white streak across the forehead, heterochromia with one glowing pink eye and one dark eye featuring a white spiral pupil, asymmetrical curved dark grey ram horns, floppy goat-like ears on both sides of the head, pale skin, mischievous half-lidded smile with small sharp fangs, white button-up blouse, black gothic maid-style cropped capelet with voluminous puff sleeves, large black bow tie with a small silver bell, black corset waist belt, black apron, layered dark grey and black frilled skirt, white gloves, black thigh-high stockings, long grey demonic tail"}        };
 
         // 角色 key → 中文名（讓 Soyo 系統提示知道）
         public static readonly Dictionary<string, string> CharacterNames = new()
@@ -155,7 +154,7 @@ namespace MusicBot2.Service
             { "nori","海苔"},
             { "fibi","菲比"},
             { "nuonuo", "糯糯" },
-            { "fishbone", "魚骨頭" },
+            { "femme", "法姆" },
         };
 
         public AIImageService()
@@ -299,7 +298,7 @@ namespace MusicBot2.Service
             { "nori","nori"},{ "海苔", "nori" },
             { "菲比","fibi"},{ "fibi", "fibi" },
             { "糯糯","nuonuo"},{ "nuonuo", "nuonuo" },
-            { "魚骨頭","fishbone"},{ "fishbone", "fishbone" },{ "fish_bone", "fishbone" },{ "fish bone", "fishbone" },
+            { "法姆","femme"},{ "femme", "femme" },{ "femme soule", "femme" }
         };
 
         // 從 prompt 中偵測提到哪些角色 key（去重、保序）
