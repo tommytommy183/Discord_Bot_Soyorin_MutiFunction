@@ -606,21 +606,24 @@ namespace MusicBot2.Service
                         .Select(l => l.Trim())
                         .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
                         .ToList();
-                    if (lines.Count < 6) continue;
+                    if (lines.Count < 10) continue;
                     if (!IsLyricsLangMatch(lyrics, effectiveLang)) continue;
 
+                    // ansPos = 答案句位置，需要前4句後4句
                     var valid = new List<int>();
-                    for (int i = 1; i < lines.Count - 2; i++)
+                    for (int ansPos = 4; ansPos < lines.Count - 4; ansPos++)
                     {
-                        var normAns = Regex.Replace(lines[i + 2].ToLowerInvariant(), @"[\s\p{P}　，。！？、♪]+", "");
-                        if (normAns.Length >= 3 && lines[i].Length >= 2 && lines[i + 1].Length >= 2)
-                            valid.Add(i);
+                        var normAns = Regex.Replace(lines[ansPos].ToLowerInvariant(), @"[\s\p{P}　，。！？、♪]+", "");
+                        if (normAns.Length >= 3
+                            && lines.GetRange(ansPos - 4, 4).All(l => l.Length >= 2)
+                            && lines.GetRange(ansPos + 1, 4).All(l => l.Length >= 2))
+                            valid.Add(ansPos);
                     }
                     if (valid.Count == 0) continue;
 
                     var pos = valid[rng.Next(valid.Count)];
                     var finalTitle = canonTitle ?? title;
-                    Console.WriteLine($"[LyricsComplete] success: {artist.Lfm} - {finalTitle} pos={pos}");
+                    Console.WriteLine($"[LyricsComplete] success: {artist.Lfm} - {finalTitle} ansPos={pos}");
 
                     var cstate = new LyricsCompleteState
                     {
@@ -629,9 +632,9 @@ namespace MusicBot2.Service
                         ArtistDisplay = artist.Display,
                         ArtistLfm     = artist.Lfm,
                         Title         = finalTitle,
-                        Line1         = lines[pos],
-                        Line2         = lines[pos + 1],
-                        AnswerLine    = lines[pos + 2],
+                        LinesAbove    = lines.GetRange(pos - 4, 4),
+                        AnswerLine    = lines[pos],
+                        LinesBelow    = lines.GetRange(pos + 1, 4),
                         HintLevel     = 0,
                         StartTime     = DateTime.UtcNow,
                         Mode          = "pool",
@@ -680,20 +683,22 @@ namespace MusicBot2.Service
                     .Select(l => l.Trim())
                     .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
                     .ToList();
-                if (lines.Count < 6) continue;
+                if (lines.Count < 10) continue;
 
                 var valid = new List<int>();
-                for (int i = 1; i < lines.Count - 2; i++)
+                for (int ansPos = 4; ansPos < lines.Count - 4; ansPos++)
                 {
-                    var normAns = Regex.Replace(lines[i + 2].ToLowerInvariant(), @"[\s\p{P}　，。！？、♪]+", "");
-                    if (normAns.Length >= 3 && lines[i].Length >= 2 && lines[i + 1].Length >= 2)
-                        valid.Add(i);
+                    var normAns = Regex.Replace(lines[ansPos].ToLowerInvariant(), @"[\s\p{P}　，。！？、♪]+", "");
+                    if (normAns.Length >= 3
+                        && lines.GetRange(ansPos - 4, 4).All(l => l.Length >= 2)
+                        && lines.GetRange(ansPos + 1, 4).All(l => l.Length >= 2))
+                        valid.Add(ansPos);
                 }
                 if (valid.Count == 0) continue;
 
                 var pos = valid[rng.Next(valid.Count)];
                 var finalTitle = canonTitle ?? title;
-                Console.WriteLine($"[LyricsComplete] custom success: {displayName} - {finalTitle} pos={pos}");
+                Console.WriteLine($"[LyricsComplete] custom success: {displayName} - {finalTitle} ansPos={pos}");
 
                 var cstate = new LyricsCompleteState
                 {
@@ -702,9 +707,9 @@ namespace MusicBot2.Service
                     ArtistDisplay = displayName,
                     ArtistLfm     = searchName,
                     Title         = finalTitle,
-                    Line1         = lines[pos],
-                    Line2         = lines[pos + 1],
-                    AnswerLine    = lines[pos + 2],
+                    LinesAbove    = lines.GetRange(pos - 4, 4),
+                    AnswerLine    = lines[pos],
+                    LinesBelow    = lines.GetRange(pos + 1, 4),
                     HintLevel     = 0,
                     StartTime     = DateTime.UtcNow,
                     Mode          = "custom",
@@ -815,14 +820,18 @@ namespace MusicBot2.Service
             var hintText = state.HintLevel == 0 ? "？？？" : MaskAnswerLine(state.AnswerLine, state.HintLevel);
             var elapsed = (int)(DateTime.UtcNow - state.StartTime).TotalMinutes;
 
+            var above = string.Join("\n", state.LinesAbove ?? new List<string>());
+            var below = string.Join("\n", state.LinesBelow ?? new List<string>());
+            var desc = $"```\n{above}\n\n▶  {hintText}\n\n{below}\n```";
+
             var eb = new EmbedBuilder()
                 .WithColor(new Color(0x5865F2))
-                .WithTitle("🎵 下一句是什麼？")
-                .WithDescription($"```\n{state.Line1}\n{state.Line2}\n\n▶  {hintText}\n```");
+                .WithTitle("🎵 空白處填什麼？")
+                .WithDescription(desc);
 
             switch (state.HintLevel)
             {
-                case 0: eb.WithFooter("直接在頻道輸入下一句歌詞作答 · 2 分後提示 1"); break;
+                case 0: eb.WithFooter("直接在頻道輸入空白處的歌詞 · 2 分後提示 1"); break;
                 case 1: eb.WithFooter($"已過 {elapsed} 分 · 提示 1：部分歌詞 · 再 2 分後提示 2"); break;
                 case 2: eb.WithFooter($"已過 {elapsed} 分 · 提示 2：更多歌詞 · 再 4 分後時間到"); break;
             }
@@ -838,10 +847,12 @@ namespace MusicBot2.Service
         {
             bool isSuccess = header.StartsWith("🎉");
             var color = isSuccess ? new Color(0x57F287) : new Color(0xED4245);
+            var above = string.Join("\n", state.LinesAbove ?? new List<string>());
+            var below = string.Join("\n", state.LinesBelow ?? new List<string>());
             return new EmbedBuilder()
                 .WithColor(color)
                 .WithTitle(header)
-                .WithDescription($"```\n{state.Line1}\n{state.Line2}\n\n▶  {state.AnswerLine}\n```")
+                .WithDescription($"```\n{above}\n\n▶  {state.AnswerLine}\n\n{below}\n```")
                 .AddField("🎵 歌曲", $"{state.ArtistDisplay} ‧ {state.Title}")
                 .Build();
         }
@@ -1273,9 +1284,9 @@ namespace MusicBot2.Service
         public string ArtistDisplay { get; set; }
         public string ArtistLfm { get; set; }
         public string Title { get; set; }
-        public string Line1 { get; set; }
-        public string Line2 { get; set; }
+        public List<string> LinesAbove { get; set; }  // 答案句前 4 句
         public string AnswerLine { get; set; }
+        public List<string> LinesBelow { get; set; }  // 答案句後 4 句
         public int HintLevel { get; set; }
         public DateTime StartTime { get; set; }
         // "pool" = 語言池, "custom" = 指定歌手
