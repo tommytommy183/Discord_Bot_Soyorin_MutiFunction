@@ -1838,36 +1838,35 @@ public class Program
                         m.Content = "⏹️ 遊戲結束";
                     });
                 }
-                // ── 接歌詞按鈕 ──────────────────────────────────────────
-                else if (cid.StartsWith("lyricscomplete_hint_"))
+            }
+            // ── 接歌詞按鈕 ──────────────────────────────────────────────
+            else if (component.Data.CustomId.StartsWith("lyricscomplete_"))
+            {
+                var lgSvc2 = _services.GetService<LyricsGameService>();
+                var cid2 = component.Data.CustomId;
+                await component.DeferAsync();
+
+                if (cid2.StartsWith("lyricscomplete_hint_"))
                 {
-                    // 快速 Redis op → UpdateAsync 原地修改訊息作為 ack
-                    var channelId = ulong.Parse(cid["lyricscomplete_hint_".Length..]);
-                    var (emb, comp2) = await lgSvc.AdvanceCompleteHintAsync(channelId);
+                    var channelId = ulong.Parse(cid2["lyricscomplete_hint_".Length..]);
+                    var (emb, comp2) = await lgSvc2.AdvanceCompleteHintAsync(channelId);
                     if (emb != null)
-                        await component.UpdateAsync(m => { m.Embed = emb; m.Components = comp2?.Build(); });
-                    else
-                        await component.RespondAsync("⚠️ 找不到進行中的遊戲", ephemeral: true);
+                        await component.Message.ModifyAsync(m => { m.Embed = emb; m.Components = comp2?.Build(); });
                 }
-                else if (cid.StartsWith("lyricscomplete_giveup_"))
+                else if (cid2.StartsWith("lyricscomplete_giveup_"))
                 {
-                    // UpdateAsync 保留揭示 embed，FollowupAsync 傳新訊息含下一題按鈕
-                    var channelId = ulong.Parse(cid["lyricscomplete_giveup_".Length..]);
-                    var (emb, comp2) = await lgSvc.GiveUpCompleteAsync(channelId);
+                    var channelId = ulong.Parse(cid2["lyricscomplete_giveup_".Length..]);
+                    var (emb, comp2) = await lgSvc2.GiveUpCompleteAsync(channelId);
                     if (emb != null)
                     {
-                        await component.UpdateAsync(m => { m.Embed = emb; m.Components = new ComponentBuilder().Build(); });
+                        await component.Message.ModifyAsync(m => { m.Embed = emb; m.Components = new ComponentBuilder().Build(); });
                         await component.FollowupAsync("要繼續嗎？", components: comp2?.Build());
                     }
-                    else
-                        await component.RespondAsync("⚠️ 找不到進行中的遊戲", ephemeral: true);
                 }
-                else if (cid.StartsWith("lyricscomplete_next_"))
+                else if (cid2.StartsWith("lyricscomplete_next_"))
                 {
-                    // 慢速（HTTP iTunes + lrclib）→ DeferAsync 先 ack
-                    await component.DeferAsync();
-                    var channelId = ulong.Parse(cid["lyricscomplete_next_".Length..]);
-                    var (emb, comp2, err) = await lgSvc.PrepareCompleteNextAsync(channelId);
+                    var channelId = ulong.Parse(cid2["lyricscomplete_next_".Length..]);
+                    var (emb, comp2, err) = await lgSvc2.PrepareCompleteNextAsync(channelId);
                     if (err != null)
                     {
                         await component.FollowupAsync($"❌ {err}", ephemeral: true);
@@ -1876,14 +1875,14 @@ public class Program
                     {
                         await component.Message.ModifyAsync(m => { m.Components = new ComponentBuilder().Build(); });
                         var newMsg = await component.FollowupAsync(embed: emb, components: comp2?.Build());
-                        await lgSvc.StartCompleteTimerAsync(channelId, newMsg.Id, component.Channel);
+                        await lgSvc2.StartCompleteTimerAsync(channelId, newMsg.Id, component.Channel);
                     }
                 }
-                else if (cid.StartsWith("lyricscomplete_end_"))
+                else if (cid2.StartsWith("lyricscomplete_end_"))
                 {
-                    var channelId = ulong.Parse(cid["lyricscomplete_end_".Length..]);
-                    await lgSvc.EndCompleteGameAsync(channelId);
-                    await component.UpdateAsync(m => { m.Components = new ComponentBuilder().Build(); });
+                    var channelId = ulong.Parse(cid2["lyricscomplete_end_".Length..]);
+                    await lgSvc2.EndCompleteGameAsync(channelId);
+                    await component.Message.ModifyAsync(m => { m.Components = new ComponentBuilder().Build(); });
                 }
             }
             // 處理歌詞控制按鈕
