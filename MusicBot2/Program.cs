@@ -1838,6 +1838,54 @@ public class Program
                         m.Content = "⏹️ 遊戲結束";
                     });
                 }
+                // ── 接歌詞按鈕 ──────────────────────────────────────────
+                else if (cid.StartsWith("lyricscomplete_hint_"))
+                {
+                    await component.DeferAsync();
+                    var channelId = ulong.Parse(cid["lyricscomplete_hint_".Length..]);
+                    var (emb, comp2) = await lgSvc.AdvanceCompleteHintAsync(channelId);
+                    if (emb != null)
+                        await component.Message.ModifyAsync(m => { m.Embed = emb; m.Components = comp2?.Build(); });
+                }
+                else if (cid.StartsWith("lyricscomplete_giveup_"))
+                {
+                    await component.DeferAsync();
+                    var channelId = ulong.Parse(cid["lyricscomplete_giveup_".Length..]);
+                    var (emb, comp2) = await lgSvc.GiveUpCompleteAsync(channelId);
+                    if (emb != null)
+                    {
+                        // 保留舊訊息（去掉按鈕），然後傳新訊息含下一題按鈕
+                        await component.Message.ModifyAsync(m => { m.Embed = emb; m.Components = new ComponentBuilder().Build(); });
+                        await component.FollowupAsync(components: comp2?.Build());
+                    }
+                }
+                else if (cid.StartsWith("lyricscomplete_next_"))
+                {
+                    // 格式：lyricscomplete_next_{channelId}_{lang}_{difficulty}
+                    var parts = cid.Split('_');
+                    var channelId = ulong.Parse(parts[2]);
+                    var lang = parts.Length > 3 ? parts[3] : "random";
+                    var difficulty = parts.Length > 4 ? parts[4] : "normal";
+                    var (emb, comp2, err) = await lgSvc.PrepareCompleteGameAsync(channelId, lang, difficulty);
+                    if (err != null)
+                    {
+                        await component.FollowupAsync($"❌ {err}", ephemeral: true);
+                    }
+                    else
+                    {
+                        // 移除上一題的按鈕
+                        await component.Message.ModifyAsync(m => { m.Components = new ComponentBuilder().Build(); });
+                        var newMsg = await component.FollowupAsync(embed: emb, components: comp2?.Build());
+                        await lgSvc.StartCompleteTimerAsync(channelId, newMsg.Id, component.Channel);
+                    }
+                }
+                else if (cid.StartsWith("lyricscomplete_end_"))
+                {
+                    var channelId = ulong.Parse(cid["lyricscomplete_end_".Length..]);
+                    await lgSvc.EndCompleteGameAsync(channelId);
+                    await component.Message.ModifyAsync(m => { m.Components = new ComponentBuilder().Build(); });
+                    await component.RespondAsync("⏹️ 接歌詞遊戲結束！", ephemeral: true);
+                }
             }
             // 處理歌詞控制按鈕
             else if (component.Data.CustomId.StartsWith("lyrics_"))
@@ -2796,6 +2844,29 @@ public class Program
                         await gameMsg.ModifyAsync(m => { m.Embed = revealEmb; m.Components = nextComp?.Build(); });
                 }
                 catch { }
+            }
+        }
+
+        // 🎵 接歌詞遊戲答題偵測
+        if (lgSvc2 != null && !message.Content.StartsWith("/"))
+        {
+            var channelId = message.Channel.Id;
+            if (await lgSvc2.HasActiveCompleteGameAsync(channelId))
+            {
+                var gameMsgId = await lgSvc2.GetCompleteGameMessageIdAsync(channelId);
+                var (correct, revealEmb, nextComp) = await lgSvc2.CheckCompleteAnswerAsync(channelId, message.Content);
+                if (correct && revealEmb != null)
+                {
+                    try { await userMessage.AddReactionAsync(new Emoji("✅")); } catch { }
+                    try
+                    {
+                        var gameMsg = await message.Channel.GetMessageAsync(gameMsgId) as IUserMessage;
+                        if (gameMsg != null)
+                            await gameMsg.ModifyAsync(m => { m.Embed = revealEmb; m.Components = new ComponentBuilder().Build(); });
+                        await message.Channel.SendMessageAsync(components: nextComp?.Build());
+                    }
+                    catch { }
+                }
             }
         }
 

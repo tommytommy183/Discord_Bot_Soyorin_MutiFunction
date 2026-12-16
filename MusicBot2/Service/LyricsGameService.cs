@@ -22,6 +22,9 @@ namespace MusicBot2.Service
         private readonly bool _useRedis;
 
         private readonly Dictionary<ulong, LyricsGameState> _activeGames = new();
+        // 接歌詞：只在記憶體保留 CTS；狀態存 Redis (TTL 15 min) + 記憶體 fallback
+        private readonly Dictionary<ulong, CancellationTokenSource> _completeCts = new();
+        private static readonly Dictionary<ulong, LyricsCompleteState> _completeMemory = new();
 
         // 指定歌手模式：記錄每個頻道的歌手資訊 & 已猜過的歌曲
         private readonly Dictionary<ulong, (string display, string search)> _lastCustomArtist = new();
@@ -491,6 +494,277 @@ namespace MusicBot2.Service
             _activeGames.Remove(channelId);
         }
 
+        // ── 接歌詞遊戲（給兩句猜下一句）────────────────────────────────
+        private const string RedisCompleteKeyPrefix = "lyricsgame:complete:";
+        private static readonly TimeSpan CompleteGameTtl = TimeSpan.FromMinutes(15);
+
+        private async Task<LyricsCompleteState> GetCompleteStateAsync(ulong channelId)
+        {
+            var key = RedisCompleteKeyPrefix + channelId;
+            if (_useRedis)
+            {
+                try
+                {
+                    var val = await _redisDb.StringGetAsync(key);
+                    if (!val.IsNullOrEmpty) return JsonConvert.DeserializeObject<LyricsCompleteState>(val);
+                }
+                catch { }
+            }
+            _completeMemory.TryGetValue(channelId, out var s);
+            return s;
+        }
+
+        private async Task SaveCompleteStateAsync(LyricsCompleteState state)
+        {
+            var key = RedisCompleteKeyPrefix + state.ChannelId;
+            if (_useRedis)
+            {
+                try { await _redisDb.StringSetAsync(key, JsonConvert.SerializeObject(state), CompleteGameTtl); return; }
+                catch { }
+            }
+            _completeMemory[state.ChannelId] = state;
+        }
+
+        private async Task DeleteCompleteStateAsync(ulong channelId)
+        {
+            if (_useRedis)
+            {
+                try { await _redisDb.KeyDeleteAsync(RedisCompleteKeyPrefix + channelId); }
+                catch { }
+            }
+            _completeMemory.Remove(channelId);
+        }
+
+        public async Task<bool> HasActiveCompleteGameAsync(ulong channelId) =>
+            await GetCompleteStateAsync(channelId) != null;
+
+        public async Task<ulong> GetCompleteGameMessageIdAsync(ulong channelId)
+        {
+            var s = await GetCompleteStateAsync(channelId);
+            return s?.GameMessageId ?? 0;
+        }
+
+        public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareCompleteGameAsync(
+            ulong channelId, string lang, string difficulty = "normal")
+        {
+            var effectiveLang = lang == "random"
+                ? DefaultArtistPools.Keys.ElementAt(new Random().Next(DefaultArtistPools.Count))
+                : lang;
+            var rng = new Random();
+            Console.WriteLine($"[LyricsComplete] PrepareCompleteGameAsync lang={lang} effectiveLang={effectiveLang} difficulty={difficulty}");
+
+            // 取消舊遊戲
+            if (_completeCts.TryGetValue(channelId, out var oldCts)) { oldCts.Cancel(); _completeCts.Remove(channelId); }
+            await DeleteCompleteStateAsync(channelId);
+
+            var pool = await GetArtistListAsync(effectiveLang);
+            var shuffled = pool.OrderBy(_ => rng.Next()).Take(8).ToList();
+
+            foreach (var artist in shuffled)
+            {
+                var songs = await GetArtistTopSongsAsync(artist.Lfm, difficulty);
+                if (songs.Count == 0) continue;
+
+                foreach (var title in songs.OrderBy(_ => rng.Next()))
+                {
+                    var (lyrics, canonTitle) = await FetchLyricsAsync(artist.Lfm, title, effectiveLang);
+                    if (string.IsNullOrWhiteSpace(lyrics)) continue;
+
+                    var lines = lyrics
+                        .Split('\n')
+                        .Select(l => l.Trim())
+                        .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
+                        .ToList();
+                    if (lines.Count < 6) continue;
+                    if (!IsLyricsLangMatch(lyrics, effectiveLang)) continue;
+
+                    var valid = new List<int>();
+                    for (int i = 1; i < lines.Count - 2; i++)
+                    {
+                        var normAns = Regex.Replace(lines[i + 2].ToLowerInvariant(), @"[\s\p{P}　，。！？、♪]+", "");
+                        if (normAns.Length >= 3 && lines[i].Length >= 2 && lines[i + 1].Length >= 2)
+                            valid.Add(i);
+                    }
+                    if (valid.Count == 0) continue;
+
+                    var pos = valid[rng.Next(valid.Count)];
+                    var finalTitle = canonTitle ?? title;
+                    Console.WriteLine($"[LyricsComplete] success: {artist.Lfm} - {finalTitle} pos={pos}");
+
+                    var cstate = new LyricsCompleteState
+                    {
+                        ChannelId     = channelId,
+                        GameMessageId = 0,
+                        ArtistDisplay = artist.Display,
+                        ArtistLfm     = artist.Lfm,
+                        Title         = finalTitle,
+                        Line1         = lines[pos],
+                        Line2         = lines[pos + 1],
+                        AnswerLine    = lines[pos + 2],
+                        HintLevel     = 0,
+                        StartTime     = DateTime.UtcNow,
+                        Lang          = lang,
+                        Difficulty    = difficulty,
+                    };
+                    _completeCts[channelId] = new CancellationTokenSource();
+                    await SaveCompleteStateAsync(cstate);
+                    var (emb, comp) = BuildCompleteGameEmbed(cstate);
+                    return (emb, comp, null);
+                }
+            }
+            return (null, null, "這次找不到合適的歌詞，請再試一次");
+        }
+
+        public async Task StartCompleteTimerAsync(ulong channelId, ulong messageId, ISocketMessageChannel channel)
+        {
+            var state = await GetCompleteStateAsync(channelId);
+            if (state == null || !_completeCts.ContainsKey(channelId)) return;
+            state.GameMessageId = messageId;
+            await SaveCompleteStateAsync(state);
+            _ = Task.Run(() => RunCompleteTimerAsync(channelId, channel));
+        }
+
+        public async Task<(bool correct, Embed embed, ComponentBuilder comp)> CheckCompleteAnswerAsync(ulong channelId, string input)
+        {
+            var state = await GetCompleteStateAsync(channelId);
+            if (state == null) return (false, null, null);
+            if (!IsLineMatch(input, state.AnswerLine)) return (false, null, null);
+
+            if (_completeCts.TryGetValue(channelId, out var cts)) { cts.Cancel(); _completeCts.Remove(channelId); }
+            await DeleteCompleteStateAsync(channelId);
+            return (true, BuildCompleteRevealEmbed(state, "🎉 答對了！"),
+                    BuildCompleteNextComp(channelId, state.Lang, state.Difficulty));
+        }
+
+        public async Task<(Embed embed, ComponentBuilder comp)> AdvanceCompleteHintAsync(ulong channelId)
+        {
+            var state = await GetCompleteStateAsync(channelId);
+            if (state == null) return (null, null);
+            if (state.HintLevel < 2) state.HintLevel++;
+            await SaveCompleteStateAsync(state);
+            return BuildCompleteGameEmbed(state);
+        }
+
+        public async Task<(Embed embed, ComponentBuilder comp)> GiveUpCompleteAsync(ulong channelId)
+        {
+            var state = await GetCompleteStateAsync(channelId);
+            if (state == null) return (null, null);
+            if (_completeCts.TryGetValue(channelId, out var cts)) { cts.Cancel(); _completeCts.Remove(channelId); }
+            await DeleteCompleteStateAsync(channelId);
+            return (BuildCompleteRevealEmbed(state, "🏳️ 放棄"),
+                    BuildCompleteNextComp(channelId, state.Lang, state.Difficulty));
+        }
+
+        public async Task EndCompleteGameAsync(ulong channelId)
+        {
+            if (_completeCts.TryGetValue(channelId, out var cts)) { cts.Cancel(); _completeCts.Remove(channelId); }
+            await DeleteCompleteStateAsync(channelId);
+        }
+
+        private async Task RunCompleteTimerAsync(ulong channelId, ISocketMessageChannel channel)
+        {
+            if (!_completeCts.TryGetValue(channelId, out var cts)) return;
+            var ct = cts.Token;
+            // 2min→hint1, 2min→hint2, 4min→time out (共8分鐘)
+            var schedule = new[] { (2, 1), (2, 2), (4, -1) };
+            try
+            {
+                foreach (var (delayMin, hintLevel) in schedule)
+                {
+                    await Task.Delay(TimeSpan.FromMinutes(delayMin), ct);
+                    var state = await GetCompleteStateAsync(channelId);
+                    if (state == null) return;
+
+                    if (hintLevel == -1)
+                    {
+                        _completeCts.Remove(channelId);
+                        await DeleteCompleteStateAsync(channelId);
+                        await UpdateMessageAsync(channel, state.GameMessageId,
+                            BuildCompleteRevealEmbed(state, "⏰ 時間到！"),
+                            BuildCompleteNextComp(channelId, state.Lang, state.Difficulty));
+                    }
+                    else
+                    {
+                        if (state.HintLevel < hintLevel) state.HintLevel = hintLevel;
+                        await SaveCompleteStateAsync(state);
+                        var (emb, comp) = BuildCompleteGameEmbed(state);
+                        await UpdateMessageAsync(channel, state.GameMessageId, emb, comp);
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+        }
+
+        private static (Embed embed, ComponentBuilder comp) BuildCompleteGameEmbed(LyricsCompleteState state)
+        {
+            var hintText = state.HintLevel == 0 ? "？？？" : MaskAnswerLine(state.AnswerLine, state.HintLevel);
+            var elapsed = (int)(DateTime.UtcNow - state.StartTime).TotalMinutes;
+
+            var eb = new EmbedBuilder()
+                .WithColor(new Color(0x5865F2))
+                .WithTitle("🎵 下一句是什麼？")
+                .WithDescription($"```\n{state.Line1}\n{state.Line2}\n\n▶  {hintText}\n```");
+
+            switch (state.HintLevel)
+            {
+                case 0: eb.WithFooter("直接在頻道輸入下一句歌詞作答 · 2 分後提示 1"); break;
+                case 1: eb.WithFooter($"已過 {elapsed} 分 · 提示 1：部分歌詞 · 再 2 分後提示 2"); break;
+                case 2: eb.WithFooter($"已過 {elapsed} 分 · 提示 2：更多歌詞 · 再 4 分後時間到"); break;
+            }
+
+            var comp = new ComponentBuilder()
+                .WithButton("⬆️ 下一個提示", $"lyricscomplete_hint_{state.ChannelId}",
+                    ButtonStyle.Primary, disabled: state.HintLevel >= 2)
+                .WithButton("🏳️ 放棄", $"lyricscomplete_giveup_{state.ChannelId}", ButtonStyle.Danger);
+            return (eb.Build(), comp);
+        }
+
+        private static Embed BuildCompleteRevealEmbed(LyricsCompleteState state, string header)
+        {
+            bool isSuccess = header.StartsWith("🎉");
+            var color = isSuccess ? new Color(0x57F287) : new Color(0xED4245);
+            return new EmbedBuilder()
+                .WithColor(color)
+                .WithTitle(header)
+                .WithDescription($"```\n{state.Line1}\n{state.Line2}\n\n▶  {state.AnswerLine}\n```")
+                .AddField("🎵 歌曲", $"{state.ArtistDisplay} ‧ {state.Title}")
+                .Build();
+        }
+
+        private static ComponentBuilder BuildCompleteNextComp(ulong channelId, string lang, string difficulty) =>
+            new ComponentBuilder()
+                .WithButton("▶️ 繼續下一題", $"lyricscomplete_next_{channelId}_{lang}_{difficulty}", ButtonStyle.Success)
+                .WithButton("⏹️ 結束遊戲", $"lyricscomplete_end_{channelId}", ButtonStyle.Secondary);
+
+        // hint1 = 前 1/4 揭露，hint2 = 前 1/2
+        private static string MaskAnswerLine(string answer, int hintLevel)
+        {
+            int reveal = hintLevel switch
+            {
+                1 => Math.Max(1, answer.Length / 4),
+                _ => Math.Max(2, answer.Length / 2),
+            };
+            var sb = new StringBuilder();
+            for (int i = 0; i < answer.Length; i++)
+                sb.Append(i < reveal || answer[i] == ' ' ? answer[i] : '＿');
+            return sb.ToString();
+        }
+
+        // 去除標點/空白後比較，允許輸入含有答案的 70% 以上
+        private static bool IsLineMatch(string input, string answer)
+        {
+            static string Norm(string s) =>
+                NormalizeChinese(Regex.Replace(s.Trim().ToLowerInvariant(),
+                    @"[\s\p{P}　，。！？、…·•・ー～♪『』「」【】《》〈〉]+", ""));
+            var ni = Norm(input);
+            var na = Norm(answer);
+            if (ni.Length < 1 || na.Length < 1) return false;
+            if (ni == na) return true;
+            if (na.Contains(ni) && ni.Length >= (int)(na.Length * 0.70)) return true;
+            if (ni.Contains(na)) return true;
+            return false;
+        }
+
         // ── 計時器 ───────────────────────────────────────────────────
         private async Task RunTimerAsync(LyricsGameState state, ISocketMessageChannel channel)
         {
@@ -874,5 +1148,22 @@ namespace MusicBot2.Service
         public string Difficulty { get; set; }
         public string Mode { get; set; }
         public CancellationTokenSource TimerCts { get; set; }
+    }
+
+    // 接歌詞遊戲狀態（可序列化存 Redis）
+    public class LyricsCompleteState
+    {
+        public ulong ChannelId { get; set; }
+        public ulong GameMessageId { get; set; }
+        public string ArtistDisplay { get; set; }
+        public string ArtistLfm { get; set; }
+        public string Title { get; set; }
+        public string Line1 { get; set; }
+        public string Line2 { get; set; }
+        public string AnswerLine { get; set; }
+        public int HintLevel { get; set; }
+        public DateTime StartTime { get; set; }
+        public string Lang { get; set; }
+        public string Difficulty { get; set; }
     }
 }

@@ -696,6 +696,34 @@ namespace MusicBot2.SlahCommands
             _lyricsGameService.StartTimer(channelId, msg.Id, Context.Channel);
         }
 
+        [SlashCommand("接歌詞", "顯示兩句歌詞，猜下一句（每頻道限一局）")]
+        public async Task LyricsCompleteAsync(
+            [Choice("English", "english"), Choice("日文", "jpop"),
+             Choice("國語", "mandarin"), Choice("隨機", "random")]
+            [Summary("語言", "歌曲語言")] string lang = "random",
+            [Choice("普通", "normal"), Choice("困難（前20首）", "hard"), Choice("簡單（前50首）", "easy")]
+            [Summary("難度", "難度（影響從前幾首歌曲選）")] string difficulty = "normal")
+        {
+            await DeferAsync();
+            var channelId = Context.Channel.Id;
+
+            if (await _lyricsGameService.HasActiveCompleteGameAsync(channelId))
+            {
+                await FollowupAsync("❌ 這個頻道已有一局接歌詞遊戲進行中！", ephemeral: true);
+                return;
+            }
+
+            var (embed, comp, error) = await _lyricsGameService.PrepareCompleteGameAsync(channelId, lang, difficulty);
+            if (error != null)
+            {
+                await FollowupAsync($"❌ {error}", ephemeral: true);
+                return;
+            }
+
+            var msg = await FollowupAsync(embed: embed, components: comp?.Build());
+            await _lyricsGameService.StartCompleteTimerAsync(channelId, msg.Id, Context.Channel);
+        }
+
         [SlashCommand("查詢殘酷二選一可用題目", "查詢2pick.app上的題目，可用ID開啟遊戲")]
         public async Task Pick2SearchAsync(
             [Summary("關鍵字", "搜尋關鍵字（可空白顯示本週熱門）")] string keyword = "")
