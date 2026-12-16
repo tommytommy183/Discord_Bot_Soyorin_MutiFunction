@@ -724,6 +724,31 @@ namespace MusicBot2.SlahCommands
             await _lyricsGameService.StartCompleteTimerAsync(channelId, msg.Id, Context.Channel);
         }
 
+        [SlashCommand("接歌詞歌手", "指定歌手，接下一句歌詞（每頻道限一局）")]
+        public async Task LyricsCompleteCustomAsync(
+            [Summary("顯示名稱", "歌手的顯示名稱（如中文名、日文名）")] string displayName,
+            [Summary("搜尋名稱", "歌手的英文或羅馬字名稱，用於搜尋歌曲")] string searchName)
+        {
+            await DeferAsync();
+            var channelId = Context.Channel.Id;
+
+            if (await _lyricsGameService.HasActiveCompleteGameAsync(channelId))
+            {
+                await FollowupAsync("❌ 這個頻道已有一局接歌詞遊戲進行中！", ephemeral: true);
+                return;
+            }
+
+            var (embed, comp, error) = await _lyricsGameService.PrepareCompleteCustomGameAsync(channelId, displayName, searchName);
+            if (error != null)
+            {
+                await FollowupAsync($"❌ {error}", ephemeral: true);
+                return;
+            }
+
+            var msg = await FollowupAsync(embed: embed, components: comp?.Build());
+            await _lyricsGameService.StartCompleteTimerAsync(channelId, msg.Id, Context.Channel);
+        }
+
         [SlashCommand("查詢殘酷二選一可用題目", "查詢2pick.app上的題目，可用ID開啟遊戲")]
         public async Task Pick2SearchAsync(
             [Summary("關鍵字", "搜尋關鍵字（可空白顯示本週熱門）")] string keyword = "")
