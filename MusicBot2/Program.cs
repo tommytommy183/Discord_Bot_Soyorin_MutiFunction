@@ -1858,10 +1858,7 @@ public class Program
                     var channelId = ulong.Parse(cid2["lyricscomplete_giveup_".Length..]);
                     var (emb, comp2) = await lgSvc2.GiveUpCompleteAsync(channelId);
                     if (emb != null)
-                    {
-                        await component.Message.ModifyAsync(m => { m.Embed = emb; m.Components = new ComponentBuilder().Build(); });
-                        await component.FollowupAsync("要繼續嗎？", components: comp2?.Build());
-                    }
+                        await component.Message.ModifyAsync(m => { m.Embed = emb; m.Components = comp2?.Build(); });
                 }
                 else if (cid2.StartsWith("lyricscomplete_next_"))
                 {
@@ -2860,8 +2857,7 @@ public class Program
                     {
                         var gameMsg = await message.Channel.GetMessageAsync(gameMsgId) as IUserMessage;
                         if (gameMsg != null)
-                            await gameMsg.ModifyAsync(m => { m.Embed = revealEmb; m.Components = new ComponentBuilder().Build(); });
-                        await message.Channel.SendMessageAsync(components: nextComp?.Build());
+                            await gameMsg.ModifyAsync(m => { m.Embed = revealEmb; m.Components = nextComp?.Build(); });
                     }
                     catch { }
                 }
