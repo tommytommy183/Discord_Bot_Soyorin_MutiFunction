@@ -588,6 +588,10 @@ namespace MusicBot2.Service
             if (_completeCts.TryGetValue(channelId, out var oldCts)) { oldCts.Cancel(); _completeCts.Remove(channelId); }
             await DeleteCompleteStateAsync(channelId);
 
+            // 讀取本次已出過的歌曲清單
+            var cfg = await GetCompleteCfgAsync(channelId);
+            var played = cfg?.PlayedTitles ?? new List<string>();
+
             var pool = await GetArtistListAsync(effectiveLang);
             var shuffled = pool.OrderBy(_ => rng.Next()).Take(8).ToList();
 
@@ -598,8 +602,17 @@ namespace MusicBot2.Service
 
                 foreach (var title in songs.OrderBy(_ => rng.Next()))
                 {
+                    // 跳過已出過的歌
+                    if (played.Any(p => string.Equals(CleanTitle(p), CleanTitle(title), StringComparison.OrdinalIgnoreCase)))
+                        continue;
+
                     var (lyrics, canonTitle) = await FetchLyricsAsync(artist.Lfm, title, effectiveLang);
                     if (string.IsNullOrWhiteSpace(lyrics)) continue;
+
+                    var finalTitle = canonTitle ?? title;
+                    // 二次確認 canonical title 也沒出過
+                    if (played.Any(p => string.Equals(CleanTitle(p), CleanTitle(finalTitle), StringComparison.OrdinalIgnoreCase)))
+                        continue;
 
                     var lines = lyrics
                         .Split('\n')
@@ -622,9 +635,9 @@ namespace MusicBot2.Service
                     if (valid.Count == 0) continue;
 
                     var pos = valid[rng.Next(valid.Count)];
-                    var finalTitle = canonTitle ?? title;
                     Console.WriteLine($"[LyricsComplete] success: {artist.Lfm} - {finalTitle} ansPos={pos}");
 
+                    played.Add(finalTitle);
                     var cstate = new LyricsCompleteState
                     {
                         ChannelId     = channelId,
@@ -640,6 +653,7 @@ namespace MusicBot2.Service
                         Mode          = "pool",
                         Lang          = lang,
                         Difficulty    = difficulty,
+                        PlayedTitles  = played,
                     };
                     _completeCts[channelId] = new CancellationTokenSource();
                     await SaveCompleteStateAsync(cstate);
@@ -659,6 +673,10 @@ namespace MusicBot2.Service
             if (_completeCts.TryGetValue(channelId, out var oldCts)) { oldCts.Cancel(); _completeCts.Remove(channelId); }
             await DeleteCompleteStateAsync(channelId);
 
+            // 讀取本次已出過的歌曲清單
+            var cfg = await GetCompleteCfgAsync(channelId);
+            var played = cfg?.PlayedTitles ?? new List<string>();
+
             var rng = new Random();
             var songs = await GetArtistTopSongsAsync(searchName, "normal");
             // 若主名稱找不到足夠歌曲，嘗試 displayName 補充
@@ -673,10 +691,19 @@ namespace MusicBot2.Service
 
             foreach (var title in songs.OrderBy(_ => rng.Next()))
             {
+                // 跳過已出過的歌
+                if (played.Any(p => string.Equals(CleanTitle(p), CleanTitle(title), StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
                 var (lyrics, canonTitle) = await FetchLyricsAsync(searchName, title, "");
                 if (string.IsNullOrWhiteSpace(lyrics))
                     (lyrics, canonTitle) = await FetchLyricsAsync(displayName, title, "");
                 if (string.IsNullOrWhiteSpace(lyrics)) continue;
+
+                var finalTitle = canonTitle ?? title;
+                // 二次確認 canonical title 也沒出過
+                if (played.Any(p => string.Equals(CleanTitle(p), CleanTitle(finalTitle), StringComparison.OrdinalIgnoreCase)))
+                    continue;
 
                 var lines = lyrics
                     .Split('\n')
@@ -697,9 +724,9 @@ namespace MusicBot2.Service
                 if (valid.Count == 0) continue;
 
                 var pos = valid[rng.Next(valid.Count)];
-                var finalTitle = canonTitle ?? title;
                 Console.WriteLine($"[LyricsComplete] custom success: {displayName} - {finalTitle} ansPos={pos}");
 
+                played.Add(finalTitle);
                 var cstate = new LyricsCompleteState
                 {
                     ChannelId     = channelId,
@@ -715,6 +742,7 @@ namespace MusicBot2.Service
                     Mode          = "custom",
                     CustomDisplay = displayName,
                     CustomSearch  = searchName,
+                    PlayedTitles  = played,
                 };
                 _completeCts[channelId] = new CancellationTokenSource();
                 await SaveCompleteStateAsync(cstate);
@@ -779,6 +807,10 @@ namespace MusicBot2.Service
         {
             if (_completeCts.TryGetValue(channelId, out var cts)) { cts.Cancel(); _completeCts.Remove(channelId); }
             await DeleteCompleteStateAsync(channelId);
+            // 清除 session config，讓下一局 PlayedTitles 重置
+            if (_useRedis)
+                await _redisDb.KeyDeleteAsync(RedisCompleteCfgPrefix + channelId);
+            _completeCfgMemory.Remove(channelId);
         }
 
         private async Task RunCompleteTimerAsync(ulong channelId, ISocketMessageChannel channel)
@@ -1297,5 +1329,7 @@ namespace MusicBot2.Service
         // custom 模式用
         public string CustomDisplay { get; set; }
         public string CustomSearch { get; set; }
+        // 本次遊戲已出過的歌曲（存在 cfg，EndGame 時清除）
+        public List<string> PlayedTitles { get; set; } = new();
     }
 }
