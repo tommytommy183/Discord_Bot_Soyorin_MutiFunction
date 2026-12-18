@@ -28,6 +28,7 @@ namespace MusicBot2.Service
 
         // 指定歌手模式：記錄每個頻道的歌手資訊 & 已猜過的歌曲
         private readonly Dictionary<ulong, (string display, string search)> _lastCustomArtist = new();
+        private readonly Dictionary<ulong, string> _lastCustomCountry = new();
         private readonly Dictionary<string, HashSet<string>> _playedSongsMemory = new();
 
         // Redis key 格式：lyricsgame:artists:{lang}
@@ -212,11 +213,14 @@ namespace MusicBot2.Service
 
         // ── 指定歌手模式 ─────────────────────────────────────────────
         public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareCustomGameAsync(
-            ulong channelId, string displayName, string searchName = "")
+            ulong channelId, string displayName, string searchName = "", string country = "")
         {
+            var (cleanDisplay, _) = ParseArtistValue(displayName); // 去掉 "|artistId" 部分用於顯示
             if (string.IsNullOrWhiteSpace(searchName))
-                searchName = _artistAlias.TryGetValue(displayName, out var aliased) ? aliased : displayName;
+                searchName = _artistAlias.TryGetValue(cleanDisplay, out var aliased) ? aliased : displayName; // searchName 保留 id 以利過濾
+            displayName = cleanDisplay; // embed 顯示用純名稱
             _lastCustomArtist[channelId] = (displayName, searchName);
+            _lastCustomCountry[channelId] = country;
             return await PrepareCustomNextAsync(channelId);
         }
 
@@ -226,12 +230,13 @@ namespace MusicBot2.Service
                 return (null, null, "找不到歌手資訊，請重新使用 /猜指定歌手 指令");
 
             var (displayName, searchName) = artist;
-            Console.WriteLine($"[LyricsGame] PrepareCustomNextAsync display={displayName} search={searchName}");
+            var country = _lastCustomCountry.TryGetValue(channelId, out var c) ? c : "";
+            Console.WriteLine($"[LyricsGame] PrepareCustomNextAsync display={displayName} search={searchName} country={country}");
 
             // 用搜尋名與顯示名各查一次，合併去重
-            var songs1 = await GetArtistTopSongsAsync(searchName);
+            var songs1 = await GetArtistTopSongsAsync(searchName, preferCountry: country);
             var songs2 = !searchName.Equals(displayName, StringComparison.OrdinalIgnoreCase)
-                ? await GetArtistTopSongsAsync(displayName)
+                ? await GetArtistTopSongsAsync(displayName, preferCountry: country)
                 : new List<string>();
             var allSongs = songs1.Union(songs2, StringComparer.OrdinalIgnoreCase).ToList();
 
@@ -668,11 +673,13 @@ namespace MusicBot2.Service
         }
 
         public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareCompleteCustomGameAsync(
-            ulong channelId, string displayName, string searchName = "")
+            ulong channelId, string displayName, string searchName = "", string country = "")
         {
-            // 若 searchName 為空，先查 alias map，否則直接用 displayName
+            var (cleanDisplay, _) = ParseArtistValue(displayName);
+            // 若 searchName 為空，先查 alias map，否則直接用 displayName（含 id）以利過濾
             if (string.IsNullOrWhiteSpace(searchName))
-                searchName = _artistAlias.TryGetValue(displayName, out var aliased) ? aliased : displayName;
+                searchName = _artistAlias.TryGetValue(cleanDisplay, out var aliased) ? aliased : displayName;
+            displayName = cleanDisplay; // embed 顯示用純名稱
 
             Console.WriteLine($"[LyricsComplete] PrepareCompleteCustomGameAsync display={displayName} search={searchName}");
 
@@ -684,11 +691,11 @@ namespace MusicBot2.Service
             var played = cfg?.PlayedTitles ?? new List<string>();
 
             var rng = new Random();
-            var songs = await GetArtistTopSongsAsync(searchName, "normal");
+            var songs = await GetArtistTopSongsAsync(searchName, "normal", country);
             // 若搜尋名找不到足夠歌曲，嘗試 displayName 補充
             if (songs.Count < 5)
             {
-                var extra = await GetArtistTopSongsAsync(displayName, "normal");
+                var extra = await GetArtistTopSongsAsync(displayName, "normal", country);
                 foreach (var s in extra)
                     if (!songs.Contains(s)) songs.Add(s);
             }
@@ -750,6 +757,7 @@ namespace MusicBot2.Service
                     Mode          = "custom",
                     CustomDisplay = displayName,
                     CustomSearch  = searchName,
+                    CustomCountry = country,
                     PlayedTitles  = played,
                 };
                 _completeCts[channelId] = new CancellationTokenSource();
@@ -770,7 +778,7 @@ namespace MusicBot2.Service
             var cfg = await GetCompleteCfgAsync(channelId);
             if (cfg == null) return (null, null, "找不到上一局的設定，請用指令重新開始");
             if (cfg.Mode == "custom")
-                return await PrepareCompleteCustomGameAsync(channelId, cfg.CustomDisplay, cfg.CustomSearch);
+                return await PrepareCompleteCustomGameAsync(channelId, cfg.CustomDisplay, cfg.CustomSearch, cfg.CustomCountry ?? "");
             return await PrepareCompleteGameAsync(channelId, cfg.Lang ?? "random", cfg.Difficulty ?? "normal");
         }
 
@@ -1002,7 +1010,8 @@ namespace MusicBot2.Service
         }
 
         // ── iTunes 歌手搜尋（autocomplete 用）────────────────────────────
-        public async Task<List<string>> SearchArtistNamesAsync(string query)
+        // 回傳 (displayLabel, value) — value 格式："{artistName}|{artistId}"
+        public async Task<List<(string label, string value)>> SearchArtistNamesAsync(string query)
         {
             if (string.IsNullOrWhiteSpace(query)) return new();
             try
@@ -1011,10 +1020,23 @@ namespace MusicBot2.Service
                 var json = await _http.GetStringAsync(url);
                 var root = JObject.Parse(json);
                 return (root["results"] as JArray ?? new JArray())
-                    .Select(r => r["artistName"]?.ToString() ?? "")
-                    .Where(n => !string.IsNullOrWhiteSpace(n))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Select(r => new
+                    {
+                        name  = r["artistName"]?.ToString() ?? "",
+                        id    = r["artistId"]?.ToString() ?? "",
+                        genre = r["primaryGenreName"]?.ToString() ?? "",
+                    })
+                    .Where(x => !string.IsNullOrWhiteSpace(x.name) && !string.IsNullOrWhiteSpace(x.id))
+                    .GroupBy(x => x.id)
+                    .Select(g => g.First())
                     .Take(25)
+                    .Select(x =>
+                    {
+                        // 顯示名稱：有 genre 就附上（方便區分同名歌手）
+                        var label = string.IsNullOrWhiteSpace(x.genre) ? x.name : $"{x.name} ({x.genre})";
+                        var value = $"{x.name}|{x.id}";
+                        return (label, value);
+                    })
                     .ToList();
             }
             catch { return new(); }
@@ -1099,44 +1121,70 @@ namespace MusicBot2.Service
 
         // ── iTunes Search API（依歌手搜歌）───────────────────────────────
         // difficulty: easy=25, normal=50, hard=100
-        private async Task<List<string>> GetArtistTopSongsAsync(string artistLfm, string difficulty = "normal")
+        // 解析 autocomplete value 格式："artistName|artistId" → (name, id)
+        private static (string name, string id) ParseArtistValue(string raw)
         {
+            var sep = raw.LastIndexOf('|');
+            if (sep > 0 && sep < raw.Length - 1 && long.TryParse(raw[(sep + 1)..], out _))
+                return (raw[..sep], raw[(sep + 1)..]);
+            return (raw, "");
+        }
+
+        private async Task<List<string>> GetArtistTopSongsAsync(string artistLfm, string difficulty = "normal", string preferCountry = "")
+        {
+            var (artistName, artistId) = ParseArtistValue(artistLfm);
+            artistLfm = artistName; // 後續用純名稱
+
             int limit = difficulty switch { "easy" => 25, "hard" => 100, _ => 50 };
             // 若有中文/日文對應，改用 iTunes 認識的英文名搜尋
             bool isCjk = ContainsCjk(artistLfm);
             string searchTerm = isCjk && _artistAlias.TryGetValue(artistLfm, out var mapped) ? mapped : artistLfm;
-            Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync artist={artistLfm} searchTerm={searchTerm} limit={limit}");
-            try
+            Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync artist={artistLfm} searchTerm={searchTerm} prefer={preferCountry} limit={limit}");
+
+            // 若指定地區，優先用該地區；再 fallback 其他地區補足
+            var countriesToTry = string.IsNullOrEmpty(preferCountry)
+                ? new[] { "", "jp", "tw" }
+                : new[] { preferCountry, "", "jp", "tw" }.Distinct().ToArray();
+            List<string> titles = new();
+            foreach (var country in countriesToTry)
             {
-                var url = $"https://itunes.apple.com/search?term={Uri.EscapeDataString(searchTerm)}&entity=song&limit=100&media=music";
-                var json = await _http.GetStringAsync(url);
-                var root = JObject.Parse(json);
-                var results = root["results"] as JArray;
-                if (results == null || results.Count == 0)
+                try
                 {
-                    Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync: no results for {searchTerm}");
-                    return new List<string>();
+                    var countryParam = string.IsNullOrEmpty(country) ? "" : $"&country={country}";
+                    var url = $"https://itunes.apple.com/search?term={Uri.EscapeDataString(searchTerm)}&entity=song&limit=100&media=music{countryParam}";
+                    var json = await _http.GetStringAsync(url);
+                    var root = JObject.Parse(json);
+                    var results = root["results"] as JArray;
+                    if (results == null || results.Count == 0) continue;
+
+                    // 有 artistId 時精確比對；CJK 名稱放寬；否則比對 artistName 關鍵字
+                    var artistWords = searchTerm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    var found = results
+                        .Where(r =>
+                        {
+                            if (!string.IsNullOrEmpty(artistId))
+                                return r["artistId"]?.ToString() == artistId;
+                            if (isCjk) return true;
+                            var rArtistName = r["artistName"]?.ToString() ?? "";
+                            return artistWords.Any(w => rArtistName.Contains(w, StringComparison.OrdinalIgnoreCase));
+                        })
+                        .Select(r => CleanTitle(r["trackName"]?.ToString() ?? ""))
+                        .Where(t => !string.IsNullOrWhiteSpace(t))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Take(limit)
+                        .ToList();
+
+                    // 把新找到的歌合併進去
+                    foreach (var t in found)
+                        if (!titles.Contains(t, StringComparer.OrdinalIgnoreCase))
+                            titles.Add(t);
+
+                    Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync: country={country} found={found.Count} total={titles.Count}");
+                    if (titles.Count >= 10) break; // 足夠就不再查其他地區
                 }
-
-                // CJK 原始名無法比對 iTunes 的英文 artistName，直接信任搜尋結果不過濾
-                var artistWords = searchTerm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                var titles = results
-                    .Where(r =>
-                    {
-                        if (isCjk) return true; // iTunes 搜尋已過濾，不再比對 artistName
-                        var artistName = r["artistName"]?.ToString() ?? "";
-                        return artistWords.Any(w => artistName.Contains(w, StringComparison.OrdinalIgnoreCase));
-                    })
-                    .Select(r => CleanTitle(r["trackName"]?.ToString() ?? ""))
-                    .Where(t => !string.IsNullOrWhiteSpace(t))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .Take(limit)
-                    .ToList();
-
-                Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync: {titles.Count} songs for {searchTerm}");
-                return titles;
+                catch (Exception ex) { Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync exception ({searchTerm} country={country}): {ex.Message}"); }
             }
-            catch (Exception ex) { Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync exception ({searchTerm}): {ex.Message}"); return new List<string>(); }
+            return titles.Take(limit).ToList();
         }
 
         // ── lrclib.net ───────────────────────────────────────────────
@@ -1457,6 +1505,7 @@ namespace MusicBot2.Service
         // custom 模式用
         public string CustomDisplay { get; set; }
         public string CustomSearch { get; set; }
+        public string CustomCountry { get; set; }
         // 本次遊戲已出過的歌曲（存在 cfg，EndGame 時清除）
         public List<string> PlayedTitles { get; set; } = new();
     }

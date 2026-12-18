@@ -34,8 +34,8 @@ namespace MusicBot2.SlahCommands
             var svc = services.GetService(typeof(LyricsGameService)) as LyricsGameService;
             if (svc == null) return AutocompletionResult.FromSuccess();
 
-            var names = await svc.SearchArtistNamesAsync(input);
-            var results = names.Select(n => new AutocompleteResult(n, n));
+            var artists = await svc.SearchArtistNamesAsync(input);
+            var results = artists.Select(a => new AutocompleteResult(a.label, a.value));
             return AutocompletionResult.FromSuccess(results);
         }
     }
@@ -697,6 +697,8 @@ namespace MusicBot2.SlahCommands
         public async Task LyricsGameCustomAsync(
             [Autocomplete(typeof(ArtistAutocompleteHandler))]
             [Summary("歌手名稱", "輸入歌手名，從下拉清單選擇")] string displayName,
+            [Choice("全球", ""), Choice("日本", "jp"), Choice("台灣", "tw"), Choice("香港", "hk"), Choice("美國", "us"), Choice("韓國", "kr")]
+            [Summary("地區", "歌手的主要市場（預設全球，日文歌手建議選日本）")] string country = "",
             [Summary("搜尋名稱", "（選填）清單找不到時手動填英文名")] string searchName = "")
         {
             await DeferAsync();
@@ -708,7 +710,7 @@ namespace MusicBot2.SlahCommands
                 return;
             }
 
-            var (embed, comp, error) = await _lyricsGameService.PrepareCustomGameAsync(channelId, displayName, searchName);
+            var (embed, comp, error) = await _lyricsGameService.PrepareCustomGameAsync(channelId, displayName, searchName, country);
             if (error != null)
             {
                 await FollowupAsync($"❌ {error}", ephemeral: true);
@@ -751,6 +753,8 @@ namespace MusicBot2.SlahCommands
         public async Task LyricsCompleteCustomAsync(
             [Autocomplete(typeof(ArtistAutocompleteHandler))]
             [Summary("歌手名稱", "輸入歌手名，從下拉清單選擇")] string displayName,
+            [Choice("全球", ""), Choice("日本", "jp"), Choice("台灣", "tw"), Choice("香港", "hk"), Choice("美國", "us"), Choice("韓國", "kr")]
+            [Summary("地區", "歌手的主要市場（預設全球，日文歌手建議選日本）")] string country = "",
             [Summary("搜尋名稱", "（選填）清單找不到時手動填英文名")] string searchName = "")
         {
             await DeferAsync();
@@ -762,7 +766,7 @@ namespace MusicBot2.SlahCommands
                 return;
             }
 
-            var (embed, comp, error) = await _lyricsGameService.PrepareCompleteCustomGameAsync(channelId, displayName, searchName);
+            var (embed, comp, error) = await _lyricsGameService.PrepareCompleteCustomGameAsync(channelId, displayName, searchName, country);
             if (error != null)
             {
                 await FollowupAsync($"❌ {error}", ephemeral: true);
