@@ -849,7 +849,22 @@ namespace MusicBot2.Service
 
         private static (Embed embed, ComponentBuilder comp) BuildCompleteGameEmbed(LyricsCompleteState state)
         {
-            var hintText = state.HintLevel == 0 ? "？？？" : MaskAnswerLine(state.AnswerLine, state.HintLevel);
+            string hintText;
+            if (state.HintLevel == 0)
+            {
+                // 每個字元顯示一個底線（空白保留），再附字數
+                var sb = new StringBuilder();
+                foreach (var ch in state.AnswerLine)
+                    sb.Append(ch == ' ' ? ' ' : '＿');
+                var charCount = state.AnswerLine.Count(c => c != ' ');
+                hintText = $"{sb}  （{charCount}字）";
+            }
+            else
+            {
+                var masked = MaskAnswerLine(state.AnswerLine, state.HintLevel);
+                var charCount = state.AnswerLine.Count(c => c != ' ');
+                hintText = $"{masked}  （{charCount}字）";
+            }
             var elapsed = (int)(DateTime.UtcNow - state.StartTime).TotalMinutes;
 
             var above = string.Join("\n", state.LinesAbove ?? new List<string>());
