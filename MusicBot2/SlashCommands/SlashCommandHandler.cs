@@ -726,8 +726,8 @@ namespace MusicBot2.SlahCommands
 
         [SlashCommand("接歌詞歌手", "指定歌手，接下一句歌詞（每頻道限一局）")]
         public async Task LyricsCompleteCustomAsync(
-            [Summary("顯示名稱", "歌手的顯示名稱（如中文名、日文名）")] string displayName,
-            [Summary("搜尋名稱", "歌手的英文或羅馬字名稱，用於搜尋歌曲")] string searchName)
+            [Summary("歌手名稱", "歌手名稱（支援中文、日文、英文）")] string displayName,
+            [Summary("搜尋名稱", "（選填）若中文名找不到，填英文/羅馬字名")] string searchName = "")
         {
             await DeferAsync();
             var channelId = Context.Channel.Id;

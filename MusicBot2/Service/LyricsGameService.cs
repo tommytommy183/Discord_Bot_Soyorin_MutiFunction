@@ -666,8 +666,12 @@ namespace MusicBot2.Service
         }
 
         public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareCompleteCustomGameAsync(
-            ulong channelId, string displayName, string searchName)
+            ulong channelId, string displayName, string searchName = "")
         {
+            // 若 searchName 為空，先查 alias map，否則直接用 displayName
+            if (string.IsNullOrWhiteSpace(searchName))
+                searchName = _artistAlias.TryGetValue(displayName, out var aliased) ? aliased : displayName;
+
             Console.WriteLine($"[LyricsComplete] PrepareCompleteCustomGameAsync display={displayName} search={searchName}");
 
             if (_completeCts.TryGetValue(channelId, out var oldCts)) { oldCts.Cancel(); _completeCts.Remove(channelId); }
@@ -679,7 +683,7 @@ namespace MusicBot2.Service
 
             var rng = new Random();
             var songs = await GetArtistTopSongsAsync(searchName, "normal");
-            // 若主名稱找不到足夠歌曲，嘗試 displayName 補充
+            // 若搜尋名找不到足夠歌曲，嘗試 displayName 補充
             if (songs.Count < 5)
             {
                 var extra = await GetArtistTopSongsAsync(displayName, "normal");
@@ -695,8 +699,9 @@ namespace MusicBot2.Service
                 if (played.Any(p => string.Equals(CleanTitle(p), CleanTitle(title), StringComparison.OrdinalIgnoreCase)))
                     continue;
 
+                // lrclib: 依序嘗試 searchName（可能英文）→ displayName（中文）
                 var (lyrics, canonTitle) = await FetchLyricsAsync(searchName, title, "");
-                if (string.IsNullOrWhiteSpace(lyrics))
+                if (string.IsNullOrWhiteSpace(lyrics) && searchName != displayName)
                     (lyrics, canonTitle) = await FetchLyricsAsync(displayName, title, "");
                 if (string.IsNullOrWhiteSpace(lyrics)) continue;
 
@@ -909,17 +914,25 @@ namespace MusicBot2.Service
                 .WithButton("▶️ 繼續下一題", $"lyricscomplete_next_{state.ChannelId}", ButtonStyle.Success)
                 .WithButton("⏹️ 結束遊戲", $"lyricscomplete_end_{state.ChannelId}", ButtonStyle.Secondary);
 
-        // hint1 = 前 1/4 揭露，hint2 = 前 1/2
+        // 用 answer 本身當 seed，讓同一題每次揭露位置固定但分散在各處
         private static string MaskAnswerLine(string answer, int hintLevel)
         {
+            var rng = new Random(answer.GetHashCode());
+            var nonSpaceIdx = Enumerable.Range(0, answer.Length)
+                .Where(i => answer[i] != ' ')
+                .OrderBy(_ => rng.Next())
+                .ToList();
+
             int reveal = hintLevel switch
             {
-                1 => Math.Max(1, answer.Length / 4),
-                _ => Math.Max(2, answer.Length / 2),
+                1 => Math.Max(2, nonSpaceIdx.Count / 4),
+                _ => Math.Max(3, nonSpaceIdx.Count / 2),
             };
+            var revealSet = nonSpaceIdx.Take(reveal).ToHashSet();
+
             var sb = new StringBuilder();
             for (int i = 0; i < answer.Length; i++)
-                sb.Append(i < reveal || answer[i] == ' ' ? answer[i] : '＿');
+                sb.Append(answer[i] == ' ' || revealSet.Contains(i) ? answer[i] : '＿');
             return sb.ToString();
         }
 
@@ -1021,29 +1034,71 @@ namespace MusicBot2.Service
             catch (Exception ex) { Console.WriteLine($"[LyricsGame] GetChartTopSongsAsync exception: {ex.Message}"); return new List<(string, string)>(); }
         }
 
+        // ── 中文/日文歌手名稱對應表（iTunes 搜尋用）────────────────────────
+        private static readonly Dictionary<string, string> _artistAlias = new(StringComparer.OrdinalIgnoreCase)
+        {
+            // 台灣/香港
+            ["周杰倫"] = "Jay Chou",    ["周杰伦"] = "Jay Chou",
+            ["五月天"]  = "Mayday",
+            ["蔡依林"] = "Jolin Tsai",
+            ["林俊傑"] = "JJ Lin",      ["林俊杰"] = "JJ Lin",
+            ["張惠妹"] = "A-Mei",       ["张惠妹"] = "A-Mei",
+            ["王力宏"] = "Leehom Wang",
+            ["孫燕姿"] = "Stefanie Sun", ["孙燕姿"] = "Stefanie Sun",
+            ["陶喆"]   = "David Tao",
+            ["張學友"] = "Jacky Cheung", ["张学友"] = "Jacky Cheung",
+            ["周華健"] = "Wakin Chau",   ["周华健"] = "Wakin Chau",
+            ["伍佰"]   = "Wu Bai",
+            ["盧廣仲"] = "Crowd Lu",     ["卢广仲"] = "Crowd Lu",
+            ["魏如萱"] = "waa wei",
+            ["謝和弦"] = "R-chord",
+            ["陳奕迅"] = "Eason Chan",   ["陈奕迅"] = "Eason Chan",
+            ["鄧紫棋"] = "G.E.M.",       ["邓紫棋"] = "G.E.M.",
+            ["方大同"] = "Khalil Fong",
+            ["蕭敬騰"] = "Jam Hsiao",    ["萧敬腾"] = "Jam Hsiao",
+            ["楊丞琳"] = "Rainie Yang",  ["杨丞琳"] = "Rainie Yang",
+            ["張韶涵"] = "Angela Chang", ["张韶涵"] = "Angela Chang",
+            ["謝安琪"] = "Kay Tse",
+            // 日本
+            ["米津玄師"] = "Kenshi Yonezu",
+            ["あいみょん"] = "Aimyon",
+            ["ヨルシカ"] = "Yorushika",
+            ["優里"]   = "Yuri",
+            ["藤井風"] = "Fujii Kaze",
+            ["official髭男dism"] = "Official HIGE DANdism",
+            ["髭男"]   = "Official HIGE DANdism",
+        };
+
+        private static bool ContainsCjk(string s) =>
+            s.Any(c => (c >= '\u3000' && c <= '\u9FFF') || (c >= '\uF900' && c <= '\uFAFF') || (c >= '\u3040' && c <= '\u30FF'));
+
         // ── iTunes Search API（依歌手搜歌）───────────────────────────────
         // difficulty: easy=25, normal=50, hard=100
         private async Task<List<string>> GetArtistTopSongsAsync(string artistLfm, string difficulty = "normal")
         {
             int limit = difficulty switch { "easy" => 25, "hard" => 100, _ => 50 };
-            Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync artist={artistLfm} limit={limit}");
+            // 若有中文/日文對應，改用 iTunes 認識的英文名搜尋
+            bool isCjk = ContainsCjk(artistLfm);
+            string searchTerm = isCjk && _artistAlias.TryGetValue(artistLfm, out var mapped) ? mapped : artistLfm;
+            Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync artist={artistLfm} searchTerm={searchTerm} limit={limit}");
             try
             {
-                var url = $"https://itunes.apple.com/search?term={Uri.EscapeDataString(artistLfm)}&entity=song&limit=100&media=music";
+                var url = $"https://itunes.apple.com/search?term={Uri.EscapeDataString(searchTerm)}&entity=song&limit=100&media=music";
                 var json = await _http.GetStringAsync(url);
                 var root = JObject.Parse(json);
                 var results = root["results"] as JArray;
                 if (results == null || results.Count == 0)
                 {
-                    Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync: no results for {artistLfm}");
+                    Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync: no results for {searchTerm}");
                     return new List<string>();
                 }
 
-                // 過濾：artistName 包含搜尋詞的任意一個字（處理合唱）
-                var artistWords = artistLfm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                // CJK 原始名無法比對 iTunes 的英文 artistName，直接信任搜尋結果不過濾
+                var artistWords = searchTerm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 var titles = results
                     .Where(r =>
                     {
+                        if (isCjk) return true; // iTunes 搜尋已過濾，不再比對 artistName
                         var artistName = r["artistName"]?.ToString() ?? "";
                         return artistWords.Any(w => artistName.Contains(w, StringComparison.OrdinalIgnoreCase));
                     })
@@ -1053,10 +1108,10 @@ namespace MusicBot2.Service
                     .Take(limit)
                     .ToList();
 
-                Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync: {titles.Count} songs for {artistLfm}");
+                Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync: {titles.Count} songs for {searchTerm}");
                 return titles;
             }
-            catch (Exception ex) { Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync exception ({artistLfm}): {ex.Message}"); return new List<string>(); }
+            catch (Exception ex) { Console.WriteLine($"[LyricsGame] GetArtistTopSongsAsync exception ({searchTerm}): {ex.Message}"); return new List<string>(); }
         }
 
         // ── lrclib.net ───────────────────────────────────────────────
