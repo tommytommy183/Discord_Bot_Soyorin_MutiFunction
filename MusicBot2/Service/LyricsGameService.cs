@@ -212,8 +212,10 @@ namespace MusicBot2.Service
 
         // ── 指定歌手模式 ─────────────────────────────────────────────
         public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareCustomGameAsync(
-            ulong channelId, string displayName, string searchName)
+            ulong channelId, string displayName, string searchName = "")
         {
+            if (string.IsNullOrWhiteSpace(searchName))
+                searchName = _artistAlias.TryGetValue(displayName, out var aliased) ? aliased : displayName;
             _lastCustomArtist[channelId] = (displayName, searchName);
             return await PrepareCustomNextAsync(channelId);
         }
@@ -993,6 +995,25 @@ namespace MusicBot2.Service
                 if (msg != null) await msg.ModifyAsync(m => { m.Embed = emb; m.Components = comp?.Build(); });
             }
             catch { }
+        }
+
+        // ── iTunes 歌手搜尋（autocomplete 用）────────────────────────────
+        public async Task<List<string>> SearchArtistNamesAsync(string query)
+        {
+            if (string.IsNullOrWhiteSpace(query)) return new();
+            try
+            {
+                var url = $"https://itunes.apple.com/search?term={Uri.EscapeDataString(query)}&entity=musicArtist&limit=25&media=music";
+                var json = await _http.GetStringAsync(url);
+                var root = JObject.Parse(json);
+                return (root["results"] as JArray ?? new JArray())
+                    .Select(r => r["artistName"]?.ToString() ?? "")
+                    .Where(n => !string.IsNullOrWhiteSpace(n))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(25)
+                    .ToList();
+            }
+            catch { return new(); }
         }
 
         // ── iTunes RSS 排行榜（依國家對應語言）────────────────────────────

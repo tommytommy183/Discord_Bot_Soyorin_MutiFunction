@@ -18,6 +18,28 @@ using static System.Net.WebRequestMethods;
 
 namespace MusicBot2.SlahCommands
 {
+    // ── 歌手名稱 Autocomplete Handler ────────────────────────────────────
+    public class ArtistAutocompleteHandler : AutocompleteHandler
+    {
+        public override async Task<AutocompletionResult> GenerateSuggestionsAsync(
+            IInteractionContext context,
+            IAutocompleteInteraction autocompleteInteraction,
+            IParameterInfo parameter,
+            IServiceProvider services)
+        {
+            var input = autocompleteInteraction.Data.Current.Value?.ToString() ?? "";
+            if (string.IsNullOrWhiteSpace(input))
+                return AutocompletionResult.FromSuccess();
+
+            var svc = services.GetService(typeof(LyricsGameService)) as LyricsGameService;
+            if (svc == null) return AutocompletionResult.FromSuccess();
+
+            var names = await svc.SearchArtistNamesAsync(input);
+            var results = names.Select(n => new AutocompleteResult(n, n));
+            return AutocompletionResult.FromSuccess(results);
+        }
+    }
+
     public class SlashCommandHandler : InteractionModuleBase<SocketInteractionContext>
     {
         private readonly Program _program;
@@ -673,8 +695,9 @@ namespace MusicBot2.SlahCommands
 
         [SlashCommand("猜指定歌手", "輸入歌手名稱，從該歌手的歌曲中猜歌詞（會記錄已猜過的歌）")]
         public async Task LyricsGameCustomAsync(
-            [Summary("顯示名稱", "歌手的顯示名稱（如中文名、日文名）")] string displayName,
-            [Summary("搜尋名稱", "歌手的英文或羅馬字名稱，用於搜尋歌曲")] string searchName)
+            [Autocomplete(typeof(ArtistAutocompleteHandler))]
+            [Summary("歌手名稱", "輸入歌手名，從下拉清單選擇")] string displayName,
+            [Summary("搜尋名稱", "（選填）清單找不到時手動填英文名")] string searchName = "")
         {
             await DeferAsync();
             var channelId = Context.Channel.Id;
@@ -726,8 +749,9 @@ namespace MusicBot2.SlahCommands
 
         [SlashCommand("接歌詞歌手", "指定歌手，接下一句歌詞（每頻道限一局）")]
         public async Task LyricsCompleteCustomAsync(
-            [Summary("歌手名稱", "歌手名稱（支援中文、日文、英文）")] string displayName,
-            [Summary("搜尋名稱", "（選填）若中文名找不到，填英文/羅馬字名")] string searchName = "")
+            [Autocomplete(typeof(ArtistAutocompleteHandler))]
+            [Summary("歌手名稱", "輸入歌手名，從下拉清單選擇")] string displayName,
+            [Summary("搜尋名稱", "（選填）清單找不到時手動填英文名")] string searchName = "")
         {
             await DeferAsync();
             var channelId = Context.Channel.Id;
