@@ -695,6 +695,7 @@ namespace MusicBot2.Service
             if (songs.Count == 0)
                 return (null, null, $"找不到 {displayName} 的歌曲，請確認名稱是否正確");
 
+            int lyricsNotFound = 0;
             foreach (var title in songs.OrderBy(_ => rng.Next()))
             {
                 // 跳過已出過的歌
@@ -705,7 +706,7 @@ namespace MusicBot2.Service
                 var (lyrics, canonTitle) = await FetchLyricsAsync(searchName, title, "");
                 if (string.IsNullOrWhiteSpace(lyrics) && searchName != displayName)
                     (lyrics, canonTitle) = await FetchLyricsAsync(displayName, title, "");
-                if (string.IsNullOrWhiteSpace(lyrics)) continue;
+                if (string.IsNullOrWhiteSpace(lyrics)) { lyricsNotFound++; continue; }
 
                 var finalTitle = canonTitle ?? title;
                 // 二次確認 canonical title 也沒出過
@@ -757,7 +758,10 @@ namespace MusicBot2.Service
                 var (emb, comp) = BuildCompleteGameEmbed(cstate);
                 return (emb, comp, null);
             }
-            return (null, null, $"找不到 {displayName} 的合適歌詞，請再試一次");
+            var msg = lyricsNotFound > 0
+                ? $"找到 {songs.Count} 首 {displayName} 的歌，但歌詞資料庫（lrclib）都查不到歌詞，可能是較冷門的歌手"
+                : $"找到 {songs.Count} 首 {displayName} 的歌，但都已經出過題了，請按「結束遊戲」重置";
+            return (null, null, msg);
         }
 
         // 繼續下一題：從 cfg（遊戲結束後仍存在）讀取 mode 和參數
@@ -1137,6 +1141,14 @@ namespace MusicBot2.Service
 
         // ── lrclib.net ───────────────────────────────────────────────
         // 回傳 (歌詞, lrclib 的正規 trackName)；找不到時兩者都是 null
+        // 從「芒果醬 Mango Jump」這種混合名取出純英文部分「Mango Jump」
+        private static string ExtractLatinPart(string s)
+        {
+            var parts = s.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                         .Where(p => !p.Any(c => (c >= '\u3000' && c <= '\u9FFF') || (c >= '\u3040' && c <= '\u30FF')));
+            return string.Join(" ", parts).Trim();
+        }
+
         private async Task<(string lyrics, string canonTitle)> FetchLyricsAsync(string artist, string title, string lang = "")
         {
             try
@@ -1147,6 +1159,31 @@ namespace MusicBot2.Service
                 var json = await _http.GetStringAsync(url);
                 var allCandidates = JArray.Parse(json);
                 Console.WriteLine($"[LyricsGame] FetchLyricsAsync artist={artist} title={title} → {allCandidates.Count} candidates");
+
+                // 中英混合名（如「芒果醬 Mango Jump」）找不到時，先試純英文部分再試一次
+                if (allCandidates.Count == 0 && ContainsCjk(artist))
+                {
+                    var latinPart = ExtractLatinPart(artist);
+                    if (!string.IsNullOrWhiteSpace(latinPart) && latinPart != artist)
+                    {
+                        var url2 = $"https://lrclib.net/api/search" +
+                                   $"?artist_name={Uri.EscapeDataString(latinPart)}" +
+                                   $"&track_name={Uri.EscapeDataString(title)}";
+                        var json2 = await _http.GetStringAsync(url2);
+                        allCandidates = JArray.Parse(json2);
+                        Console.WriteLine($"[LyricsGame] FetchLyricsAsync latin fallback artist={latinPart} → {allCandidates.Count} candidates");
+                    }
+                }
+
+                // 仍然找不到時：純用 track_name 搜（不含 artist_name），給 CJK 純中/日文名的歌手用
+                if (allCandidates.Count == 0)
+                {
+                    var urlQ = $"https://lrclib.net/api/search?track_name={Uri.EscapeDataString(title)}";
+                    var jsonQ = await _http.GetStringAsync(urlQ);
+                    allCandidates = JArray.Parse(jsonQ);
+                    Console.WriteLine($"[LyricsGame] FetchLyricsAsync title-only fallback title={title} → {allCandidates.Count} candidates");
+                }
+
                 var candidates = allCandidates.Take(8).ToList();
 
                 // 依語言排序：jpop/mandarin 優先選含 CJK 字符的歌詞，english 優先選無 CJK
