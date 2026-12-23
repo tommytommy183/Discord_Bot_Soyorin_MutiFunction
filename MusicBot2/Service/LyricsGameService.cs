@@ -21,6 +21,8 @@ namespace MusicBot2.Service
         private readonly IDatabase _redisDb;
         private readonly bool _useRedis;
 
+        private readonly string _youtubeApiKey;
+
         private readonly Dictionary<ulong, LyricsGameState> _activeGames = new();
         // 接歌詞：只在記憶體保留 CTS；狀態存 Redis (TTL 15 min) + 記憶體 fallback
         private readonly Dictionary<ulong, CancellationTokenSource> _completeCts = new();
@@ -136,6 +138,7 @@ namespace MusicBot2.Service
         {
             _http = new HttpClient();
             _http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "DiscordBot-Soyo/1.0");
+            _youtubeApiKey = config["YouTube:ApiKey"] ?? "";
 
             if (redisConn != null)
             {
@@ -777,9 +780,251 @@ namespace MusicBot2.Service
         {
             var cfg = await GetCompleteCfgAsync(channelId);
             if (cfg == null) return (null, null, "找不到上一局的設定，請用指令重新開始");
+            if (cfg.Mode == "playlist")
+                return await PrepareCompletePlaylistNextAsync(channelId, cfg);
             if (cfg.Mode == "custom")
                 return await PrepareCompleteCustomGameAsync(channelId, cfg.CustomDisplay, cfg.CustomSearch, cfg.CustomCountry ?? "");
             return await PrepareCompleteGameAsync(channelId, cfg.Lang ?? "random", cfg.Difficulty ?? "normal");
+        }
+
+        // ── YouTube 播放清單模式 ──────────────────────────────────────
+
+        // 從播放清單開新局（猜歌名模式）
+        public async Task<(Embed embed, ComponentBuilder comp, string error)> PreparePlaylistGameAsync(
+            ulong channelId, string playlistUrl)
+        {
+            if (string.IsNullOrEmpty(_youtubeApiKey))
+                return (null, null, "尚未設定 YouTube API Key，請聯絡管理員");
+
+            var candidates = await GetYouTubePlaylistSongsAsync(playlistUrl);
+            if (candidates.Count == 0)
+                return (null, null, "找不到播放清單，請確認網址是否正確（需為公開播放清單）");
+
+            Console.WriteLine($"[LyricsGame] playlist 猜歌名 candidates={candidates.Count}");
+            var rng = new Random();
+            foreach (var (artist, title) in candidates.OrderBy(_ => rng.Next()))
+            {
+                var (lyrics, canonTitle) = await FetchLyricsAsync(artist, title, "");
+                if (string.IsNullOrWhiteSpace(lyrics)) continue;
+                var lines = lyrics.Split('\n')
+                    .Select(l => l.Trim())
+                    .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
+                    .ToList();
+                if (lines.Count < 6) continue;
+
+                var state = new LyricsGameState
+                {
+                    ChannelId = channelId, GameMessageId = 0,
+                    ArtistDisplay = string.IsNullOrWhiteSpace(artist) ? "Unknown" : artist,
+                    ArtistLfm = artist,
+                    Title = canonTitle ?? title,
+                    LyricsLines = lines,
+                    CurrentHintLevel = 0, StartTime = DateTime.UtcNow,
+                    IsActive = true, Lang = "random", Difficulty = "normal",
+                    Mode = "playlist", TimerCts = new CancellationTokenSource(),
+                };
+                _activeGames[channelId] = state;
+                var (emb, comp) = BuildGameEmbed(state);
+                return (emb, comp, null);
+            }
+            return (null, null, "播放清單中找不到有歌詞的歌曲，請確認清單內容");
+        }
+
+        // 從播放清單開新局（接歌詞模式）
+        public async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareCompletePlaylistGameAsync(
+            ulong channelId, string playlistUrl)
+        {
+            if (string.IsNullOrEmpty(_youtubeApiKey))
+                return (null, null, "尚未設定 YouTube API Key，請聯絡管理員");
+
+            var candidates = await GetYouTubePlaylistSongsAsync(playlistUrl);
+            if (candidates.Count == 0)
+                return (null, null, "找不到播放清單，請確認網址是否正確（需為公開播放清單）");
+
+            Console.WriteLine($"[LyricsComplete] playlist 接歌詞 candidates={candidates.Count}");
+
+            if (_completeCts.TryGetValue(channelId, out var oldCts)) { oldCts.Cancel(); _completeCts.Remove(channelId); }
+            await DeleteCompleteStateAsync(channelId);
+
+            var cfg = await GetCompleteCfgAsync(channelId);
+            var played = new List<string>(); // 新播放清單遊戲 → 重置 played list
+            var playlistSongs = candidates.Select(c => new PlaylistSong { Artist = c.artist, Title = c.title }).ToList();
+
+            return await TryNextPlaylistSongAsync(channelId, playlistSongs, played, playlistUrl);
+        }
+
+        // 繼續播放清單遊戲的下一題
+        private async Task<(Embed embed, ComponentBuilder comp, string error)> PrepareCompletePlaylistNextAsync(
+            ulong channelId, LyricsCompleteState cfg)
+        {
+            var playlistSongs = cfg.PlaylistSongs ?? new List<PlaylistSong>();
+            var played = cfg.PlayedTitles ?? new List<string>();
+            return await TryNextPlaylistSongAsync(channelId, playlistSongs, played, cfg.PlaylistUrl ?? "");
+        }
+
+        private async Task<(Embed embed, ComponentBuilder comp, string error)> TryNextPlaylistSongAsync(
+            ulong channelId, List<PlaylistSong> songs, List<string> played, string playlistUrl)
+        {
+            var rng = new Random();
+            foreach (var song in songs.OrderBy(_ => rng.Next()))
+            {
+                if (played.Any(p => string.Equals(CleanTitle(p), CleanTitle(song.Title), StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                var (lyrics, canonTitle) = await FetchLyricsAsync(song.Artist, song.Title, "");
+                if (string.IsNullOrWhiteSpace(lyrics)) continue;
+
+                var finalTitle = canonTitle ?? song.Title;
+                if (played.Any(p => string.Equals(CleanTitle(p), CleanTitle(finalTitle), StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                var lines = lyrics.Split('\n')
+                    .Select(l => l.Trim())
+                    .Where(l => !string.IsNullOrWhiteSpace(l) && !l.StartsWith('['))
+                    .ToList();
+                if (lines.Count < 10) continue;
+
+                var valid = new List<int>();
+                for (int ansPos = 4; ansPos < lines.Count - 4; ansPos++)
+                {
+                    var normAns = Regex.Replace(lines[ansPos].ToLowerInvariant(), @"[\s\p{P}　，。！？、♪]+", "");
+                    if (normAns.Length >= 3
+                        && lines.GetRange(ansPos - 4, 4).All(l => l.Length >= 2)
+                        && lines.GetRange(ansPos + 1, 4).All(l => l.Length >= 2))
+                        valid.Add(ansPos);
+                }
+                if (valid.Count == 0) continue;
+
+                var pos = valid[rng.Next(valid.Count)];
+                Console.WriteLine($"[LyricsComplete] playlist success: {song.Artist} - {finalTitle} ansPos={pos}");
+
+                played.Add(finalTitle);
+                var cstate = new LyricsCompleteState
+                {
+                    ChannelId = channelId, GameMessageId = 0,
+                    ArtistDisplay = string.IsNullOrWhiteSpace(song.Artist) ? "Unknown" : song.Artist,
+                    ArtistLfm = song.Artist,
+                    Title = finalTitle,
+                    LinesAbove = lines.GetRange(pos - 4, 4),
+                    AnswerLine = lines[pos],
+                    LinesBelow = lines.GetRange(pos + 1, 4),
+                    HintLevel = 0, StartTime = DateTime.UtcNow,
+                    Mode = "playlist",
+                    PlaylistSongs = songs,
+                    PlaylistUrl = playlistUrl,
+                    PlayedTitles = played,
+                };
+                _completeCts[channelId] = new CancellationTokenSource();
+                await SaveCompleteStateAsync(cstate);
+                await SaveCompleteCfgAsync(cstate);
+                var (emb, comp) = BuildCompleteGameEmbed(cstate);
+                return (emb, comp, null);
+            }
+            return (null, null, $"播放清單中的歌都出過了！共完成 {played.Count} 首，請重新使用指令開始");
+        }
+
+        // ── YouTube Helper ────────────────────────────────────────────
+
+        private async Task<List<(string artist, string title)>> GetYouTubePlaylistSongsAsync(string playlistUrl)
+        {
+            var playlistId = ExtractPlaylistId(playlistUrl);
+            if (string.IsNullOrEmpty(playlistId)) return new List<(string, string)>();
+
+            var all = new List<(string artist, string title)>();
+            string pageToken = null;
+            do
+            {
+                var url = $"https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&maxResults=50&playlistId={Uri.EscapeDataString(playlistId)}&key={Uri.EscapeDataString(_youtubeApiKey)}";
+                if (pageToken != null) url += $"&pageToken={Uri.EscapeDataString(pageToken)}";
+
+                string respStr;
+                try { respStr = await _http.GetStringAsync(url); }
+                catch (Exception ex) { Console.WriteLine($"[YouTube] API error: {ex.Message}"); break; }
+
+                var json = JObject.Parse(respStr);
+                if (json["error"] != null) { Console.WriteLine($"[YouTube] API returned error: {json["error"]["message"]}"); break; }
+
+                foreach (var item in json["items"] ?? new JArray())
+                {
+                    var videoTitle = item["snippet"]?["title"]?.ToString();
+                    if (string.IsNullOrWhiteSpace(videoTitle) || videoTitle == "Deleted video" || videoTitle == "Private video")
+                        continue;
+                    all.AddRange(ParseVideoTitle(videoTitle));
+                }
+                pageToken = json["nextPageToken"]?.ToString();
+            } while (pageToken != null && all.Count < 300);
+
+            Console.WriteLine($"[YouTube] playlist={playlistId} total raw candidates={all.Count}");
+            return all;
+        }
+
+        private static string ExtractPlaylistId(string url)
+        {
+            var m = Regex.Match(url ?? "", @"[?&]list=([A-Za-z0-9_\-]+)");
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
+        private static List<(string artist, string title)> ParseVideoTitle(string raw)
+        {
+            // 去除常見雜訊
+            var cleaned = Regex.Replace(raw, @"[\(\[【](?:Official|MV|M/V|PV|Lyric|Audio|Live|Full\s*Ver|Short\s*Ver|Music\s*Video)[^\)\]】]*[\)\]】]", "", RegexOptions.IgnoreCase).Trim();
+            cleaned = Regex.Replace(cleaned, @"\s*(Official\s*(?:MV|Music\s*Video|Video|PV)|Music\s*Video|MV|M/V)\s*$", "", RegexOptions.IgnoreCase).Trim();
+
+            // 嘗試 Artist「Title」 或 Artist『Title』
+            var bracketMatch = Regex.Match(cleaned, @"^(.+?)\s*[「『](.*?)[」』]");
+            if (bracketMatch.Success)
+            {
+                var a = bracketMatch.Groups[1].Value.Trim();
+                var t = bracketMatch.Groups[2].Value.Trim();
+                if (!string.IsNullOrWhiteSpace(a) && !string.IsNullOrWhiteSpace(t))
+                    return new List<(string, string)> { (a, t), (t, a) };
+            }
+
+            // 嘗試 Artist【Title】
+            var angleA = Regex.Match(cleaned, @"^(.+?)【(.*?)】");
+            if (angleA.Success)
+            {
+                var a = angleA.Groups[1].Value.Trim();
+                var t = angleA.Groups[2].Value.Trim();
+                if (!string.IsNullOrWhiteSpace(a) && !string.IsNullOrWhiteSpace(t))
+                    return new List<(string, string)> { (a, t), (t, a) };
+            }
+
+            // 嘗試 【Title】Artist
+            var angleB = Regex.Match(cleaned, @"^【(.*?)】\s*(.+)");
+            if (angleB.Success)
+            {
+                var t = angleB.Groups[1].Value.Trim();
+                var a = angleB.Groups[2].Value.Trim();
+                if (!string.IsNullOrWhiteSpace(a) && !string.IsNullOrWhiteSpace(t))
+                    return new List<(string, string)> { (a, t), (t, a) };
+            }
+
+            // 嘗試 " - " / " – " / " — " 分割
+            foreach (var sep in new[] { " - ", " – ", " — " })
+            {
+                var idx = cleaned.IndexOf(sep, StringComparison.Ordinal);
+                if (idx > 0)
+                {
+                    var p1 = cleaned[..idx].Trim();
+                    var p2 = cleaned[(idx + sep.Length)..].Trim();
+                    if (!string.IsNullOrWhiteSpace(p1) && !string.IsNullOrWhiteSpace(p2))
+                        return new List<(string, string)> { (p1, p2), (p2, p1) };
+                }
+            }
+
+            // 嘗試 " / " 分割
+            var slashIdx = cleaned.IndexOf(" / ", StringComparison.Ordinal);
+            if (slashIdx > 0)
+            {
+                var p1 = cleaned[..slashIdx].Trim();
+                var p2 = cleaned[(slashIdx + 3)..].Trim();
+                if (!string.IsNullOrWhiteSpace(p1) && !string.IsNullOrWhiteSpace(p2))
+                    return new List<(string, string)> { (p1, p2), (p2, p1) };
+            }
+
+            // 找不到分隔符，只能用標題搜尋
+            return new List<(string, string)> { ("", cleaned.Trim()) };
         }
 
         public async Task StartCompleteTimerAsync(ulong channelId, ulong messageId, ISocketMessageChannel channel)
@@ -1497,7 +1742,7 @@ namespace MusicBot2.Service
         public List<string> LinesBelow { get; set; }  // 答案句後 4 句
         public int HintLevel { get; set; }
         public DateTime StartTime { get; set; }
-        // "pool" = 語言池, "custom" = 指定歌手
+        // "pool" = 語言池, "custom" = 指定歌手, "playlist" = YouTube 播放清單
         public string Mode { get; set; }
         // pool 模式用
         public string Lang { get; set; }
@@ -1506,7 +1751,16 @@ namespace MusicBot2.Service
         public string CustomDisplay { get; set; }
         public string CustomSearch { get; set; }
         public string CustomCountry { get; set; }
+        // playlist 模式用
+        public List<PlaylistSong> PlaylistSongs { get; set; }
+        public string PlaylistUrl { get; set; }
         // 本次遊戲已出過的歌曲（存在 cfg，EndGame 時清除）
         public List<string> PlayedTitles { get; set; } = new();
+    }
+
+    public class PlaylistSong
+    {
+        public string Artist { get; set; }
+        public string Title { get; set; }
     }
 }

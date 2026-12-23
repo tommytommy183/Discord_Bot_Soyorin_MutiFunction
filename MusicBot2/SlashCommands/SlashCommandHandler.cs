@@ -777,6 +777,54 @@ namespace MusicBot2.SlahCommands
             await _lyricsGameService.StartCompleteTimerAsync(channelId, msg.Id, Context.Channel);
         }
 
+        [SlashCommand("猜歌詞播放清單", "貼上 YouTube 播放清單，從清單中隨機抽歌猜歌詞")]
+        public async Task LyricsPlaylistGameAsync(
+            [Summary("播放清單網址", "YouTube 播放清單的完整網址（需為公開）")] string playlistUrl)
+        {
+            await DeferAsync();
+            var channelId = Context.Channel.Id;
+
+            if (_lyricsGameService.HasActiveGame(channelId))
+            {
+                await FollowupAsync("❌ 這個頻道已有一局猜歌詞遊戲進行中，請等待結束後再開始！", ephemeral: true);
+                return;
+            }
+
+            var (embed, comp, error) = await _lyricsGameService.PreparePlaylistGameAsync(channelId, playlistUrl);
+            if (error != null)
+            {
+                await FollowupAsync($"❌ {error}", ephemeral: true);
+                return;
+            }
+
+            var msg = await FollowupAsync(embed: embed, components: comp?.Build());
+            _lyricsGameService.StartTimer(channelId, msg.Id, Context.Channel);
+        }
+
+        [SlashCommand("接歌詞播放清單", "貼上 YouTube 播放清單，從清單中隨機抽歌接歌詞")]
+        public async Task LyricsCompletePlaylistAsync(
+            [Summary("播放清單網址", "YouTube 播放清單的完整網址（需為公開）")] string playlistUrl)
+        {
+            await DeferAsync();
+            var channelId = Context.Channel.Id;
+
+            if (await _lyricsGameService.HasActiveCompleteGameAsync(channelId))
+            {
+                await FollowupAsync("❌ 這個頻道已有一局接歌詞遊戲進行中！", ephemeral: true);
+                return;
+            }
+
+            var (embed, comp, error) = await _lyricsGameService.PrepareCompletePlaylistGameAsync(channelId, playlistUrl);
+            if (error != null)
+            {
+                await FollowupAsync($"❌ {error}", ephemeral: true);
+                return;
+            }
+
+            var msg = await FollowupAsync(embed: embed, components: comp?.Build());
+            await _lyricsGameService.StartCompleteTimerAsync(channelId, msg.Id, Context.Channel);
+        }
+
         [SlashCommand("查詢殘酷二選一可用題目", "查詢2pick.app上的題目，可用ID開啟遊戲")]
         public async Task Pick2SearchAsync(
             [Summary("關鍵字", "搜尋關鍵字（可空白顯示本週熱門）")] string keyword = "")
