@@ -967,8 +967,40 @@ namespace MusicBot2.Service
         private static List<(string artist, string title)> ParseVideoTitle(string raw)
         {
             // 去除常見雜訊
-            var cleaned = Regex.Replace(raw, @"[\(\[【](?:Official|MV|M/V|PV|Lyric|Audio|Live|Full\s*Ver|Short\s*Ver|Music\s*Video)[^\)\]】]*[\)\]】]", "", RegexOptions.IgnoreCase).Trim();
-            cleaned = Regex.Replace(cleaned, @"\s*(Official\s*(?:MV|Music\s*Video|Video|PV)|Music\s*Video|MV|M/V)\s*$", "", RegexOptions.IgnoreCase).Trim();
+            var cleaned = raw;
+
+            // 括號類雜訊（官方、MV、HD、歌詞版 等）
+            cleaned = Regex.Replace(cleaned, @"[\(\[（【〔](?:Official|MV|M/V|PV|Lyric|Audio|Live|Full\s*Ver\.?|Short\s*Ver\.?|Music\s*Video|Lyrics?|高畫質|高清|HD|HQ|4K|Full\s*HD|完整版|歌[詞词][版]?)[^\)\]）】〕]*[\)\]）】〕]", "", RegexOptions.IgnoreCase).Trim();
+
+            // 結尾雜訊（依順序，從最長到最短）
+            var suffixPatterns = new[]
+            {
+                @"\s*[\+＋]\s*歌[詞词][版]?\s*$",           // +歌詞 / +歌詞版
+                @"\s*[/／]\s*歌[詞词][版]?\s*$",             // / 歌詞
+                @"\s*[\+＋]強化低音.*$",                      // +強化低音...
+                @"\s*歌[詞词][版]?\s*$",                      // 結尾純 歌詞 / 歌詞版
+                @"\s*官方版?\s*(?:MV|PV|Music\s*Video|Video)?\s*$", // 官方MV
+                @"\s*Official\s*(?:MV|PV|Music\s*Video|Video|Audio)?\s*$",
+                @"\s*Music\s*Video\s*$",
+                @"\s*M/V\s*$",
+                @"\s*\bMV\b\s*$",
+                @"\s*\bHD\b\s*完整版\s*$",
+                @"\s*\bHD\b\s*$",
+                @"\s*\bHQ\b\s*$",
+                @"\s*高畫質.*$",
+                @"\s*[\(\（]\s*\d{4}\s*[\)\）]\s*$",          // (2023)
+                @"\s*\d{4}年\s*$",
+                @"\s*(?:台視|三立|華視|東森|衛視|中視|民視|TVBS|三立華劇|緯來|GTV).*$",
+            };
+            foreach (var p in suffixPatterns)
+                cleaned = Regex.Replace(cleaned, p, "", RegexOptions.IgnoreCase).Trim();
+
+            // 開頭編號: "1. " "1、"
+            cleaned = Regex.Replace(cleaned, @"^\d+[\.、\s]+", "").Trim();
+
+            // 拆分後若某段是純雜訊（歌詞、HD 等），視為找不到分隔符
+            static bool IsNoisyToken(string s) =>
+                Regex.IsMatch(s, @"^(?:歌[詞词][版]?|歌[词]版|HD|HQ|MV|M/V|PV|Official|Audio|Lyric|Lyrics|歌)$", RegexOptions.IgnoreCase);
 
             // 嘗試 Artist「Title」 或 Artist『Title』
             var bracketMatch = Regex.Match(cleaned, @"^(.+?)\s*[「『](.*?)[」』]");
@@ -1008,18 +1040,21 @@ namespace MusicBot2.Service
                 {
                     var p1 = cleaned[..idx].Trim();
                     var p2 = cleaned[(idx + sep.Length)..].Trim();
-                    if (!string.IsNullOrWhiteSpace(p1) && !string.IsNullOrWhiteSpace(p2))
+                    if (!string.IsNullOrWhiteSpace(p1) && !string.IsNullOrWhiteSpace(p2)
+                        && !IsNoisyToken(p1) && !IsNoisyToken(p2))
                         return new List<(string, string)> { (p1, p2), (p2, p1) };
                 }
             }
 
-            // 嘗試 " / " 分割
-            var slashIdx = cleaned.IndexOf(" / ", StringComparison.Ordinal);
-            if (slashIdx > 0)
+            // 嘗試 " / " 分割（取最後一個 / 前後，避免多段格式）
+            var allSlash = Regex.Matches(cleaned, @" / ");
+            if (allSlash.Count > 0)
             {
-                var p1 = cleaned[..slashIdx].Trim();
-                var p2 = cleaned[(slashIdx + 3)..].Trim();
-                if (!string.IsNullOrWhiteSpace(p1) && !string.IsNullOrWhiteSpace(p2))
+                var lastSlash = allSlash[allSlash.Count - 1];
+                var p1 = cleaned[..lastSlash.Index].Trim();
+                var p2 = cleaned[(lastSlash.Index + 3)..].Trim();
+                if (!string.IsNullOrWhiteSpace(p1) && !string.IsNullOrWhiteSpace(p2)
+                    && !IsNoisyToken(p1) && !IsNoisyToken(p2))
                     return new List<(string, string)> { (p1, p2), (p2, p1) };
             }
 
@@ -1442,6 +1477,13 @@ namespace MusicBot2.Service
             return string.Join(" ", parts).Trim();
         }
 
+        private static string ExtractCjkPart(string s)
+        {
+            var parts = s.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                         .Where(p => p.Any(c => (c >= '\u3000' && c <= '\u9FFF') || (c >= '\u3040' && c <= '\u30FF')));
+            return string.Join(" ", parts).Trim();
+        }
+
         private async Task<(string lyrics, string canonTitle)> FetchLyricsAsync(string artist, string title, string lang = "")
         {
             try
@@ -1454,21 +1496,59 @@ namespace MusicBot2.Service
                 Console.WriteLine($"[LyricsGame] FetchLyricsAsync artist={artist} title={title} → {allCandidates.Count} candidates");
 
                 // 中英混合名（如「芒果醬 Mango Jump」）找不到時，先試純英文部分再試一次
-                if (allCandidates.Count == 0 && ContainsCjk(artist))
+                var artistLatin = ContainsCjk(artist) ? ExtractLatinPart(artist) : artist;
+                var titleCjk    = ContainsCjk(title)  ? ExtractCjkPart(title)    : "";
+                var titleLatin  = ContainsCjk(title)  ? ExtractLatinPart(title)  : "";
+
+                if (allCandidates.Count == 0 && !string.IsNullOrWhiteSpace(artistLatin) && artistLatin != artist)
                 {
-                    var latinPart = ExtractLatinPart(artist);
-                    if (!string.IsNullOrWhiteSpace(latinPart) && latinPart != artist)
+                    // Latin(artist) + full title
+                    var json2 = await _http.GetStringAsync(
+                        $"https://lrclib.net/api/search?artist_name={Uri.EscapeDataString(artistLatin)}&track_name={Uri.EscapeDataString(title)}");
+                    allCandidates = JArray.Parse(json2);
+                    Console.WriteLine($"[LyricsGame] FetchLyricsAsync latin artist={artistLatin} → {allCandidates.Count}");
+                }
+
+                // Latin(artist) + CJK(title)：最有效的組合（Jay Chou + 稻香）
+                if (allCandidates.Count == 0 && !string.IsNullOrWhiteSpace(artistLatin) && artistLatin != artist && !string.IsNullOrWhiteSpace(titleCjk))
+                {
+                    var json3 = await _http.GetStringAsync(
+                        $"https://lrclib.net/api/search?artist_name={Uri.EscapeDataString(artistLatin)}&track_name={Uri.EscapeDataString(titleCjk)}");
+                    allCandidates = JArray.Parse(json3);
+                    Console.WriteLine($"[LyricsGame] FetchLyricsAsync latin artist={artistLatin} + cjk title={titleCjk} → {allCandidates.Count}");
+                }
+
+                // 純 CJK 組合：CJK(artist) + CJK(title)
+                if (allCandidates.Count == 0 && ContainsCjk(artist) && !string.IsNullOrWhiteSpace(titleCjk))
+                {
+                    var cjkArtist = ExtractCjkPart(artist);
+                    if (!string.IsNullOrWhiteSpace(cjkArtist))
                     {
-                        var url2 = $"https://lrclib.net/api/search" +
-                                   $"?artist_name={Uri.EscapeDataString(latinPart)}" +
-                                   $"&track_name={Uri.EscapeDataString(title)}";
-                        var json2 = await _http.GetStringAsync(url2);
-                        allCandidates = JArray.Parse(json2);
-                        Console.WriteLine($"[LyricsGame] FetchLyricsAsync latin fallback artist={latinPart} → {allCandidates.Count} candidates");
+                        var json4 = await _http.GetStringAsync(
+                            $"https://lrclib.net/api/search?artist_name={Uri.EscapeDataString(cjkArtist)}&track_name={Uri.EscapeDataString(titleCjk)}");
+                        allCandidates = JArray.Parse(json4);
+                        Console.WriteLine($"[LyricsGame] FetchLyricsAsync cjk artist={cjkArtist} + cjk title={titleCjk} → {allCandidates.Count}");
                     }
                 }
 
-                // 仍然找不到時：純用 track_name 搜（不含 artist_name），給 CJK 純中/日文名的歌手用
+                // full artist + CJK(title)
+                if (allCandidates.Count == 0 && !string.IsNullOrWhiteSpace(titleCjk) && titleCjk != title)
+                {
+                    var json5 = await _http.GetStringAsync(
+                        $"https://lrclib.net/api/search?artist_name={Uri.EscapeDataString(artist)}&track_name={Uri.EscapeDataString(titleCjk)}");
+                    allCandidates = JArray.Parse(json5);
+                    Console.WriteLine($"[LyricsGame] FetchLyricsAsync cjk title={titleCjk} → {allCandidates.Count}");
+                }
+
+                // 仍然找不到時：純用 track_name 搜（CJK 部分優先，再 fallback 完整 title）
+                if (allCandidates.Count == 0 && !string.IsNullOrWhiteSpace(titleCjk) && titleCjk != title)
+                {
+                    var jsonC = await _http.GetStringAsync(
+                        $"https://lrclib.net/api/search?track_name={Uri.EscapeDataString(titleCjk)}");
+                    allCandidates = JArray.Parse(jsonC);
+                    Console.WriteLine($"[LyricsGame] FetchLyricsAsync title-only cjk={titleCjk} → {allCandidates.Count}");
+                }
+
                 if (allCandidates.Count == 0)
                 {
                     var urlQ = $"https://lrclib.net/api/search?track_name={Uri.EscapeDataString(title)}";
