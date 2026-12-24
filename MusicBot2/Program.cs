@@ -2840,6 +2840,10 @@ public class Program
                 }
                 catch { }
             }
+            else if (!correct && lgSvc2.IsCloseAnswer(message.Channel.Id, message.Content))
+            {
+                try { await userMessage.AddReactionAsync(new Emoji("🔥")); } catch { }
+            }
         }
 
         // 🎵 接歌詞遊戲答題偵測
@@ -2860,6 +2864,10 @@ public class Program
                             await gameMsg.ModifyAsync(m => { m.Embed = revealEmb; m.Components = nextComp?.Build(); });
                     }
                     catch { }
+                }
+                else if (!correct && await lgSvc2.IsCloseLineAsync(channelId, message.Content))
+                {
+                    try { await userMessage.AddReactionAsync(new Emoji("🔥")); } catch { }
                 }
             }
         }

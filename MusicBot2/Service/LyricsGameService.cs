@@ -1243,7 +1243,7 @@ namespace MusicBot2.Service
             return sb.ToString();
         }
 
-        // 去除標點/空白後比較，允許輸入含有答案的 70% 以上
+        // 去除標點/空白後比較，允許輸入含有答案的 70% 以上，或 Levenshtein ≤ 2
         private static bool IsLineMatch(string input, string answer)
         {
             static string Norm(string s) =>
@@ -1256,7 +1256,27 @@ namespace MusicBot2.Service
             if (ni == na) return true;
             if (na.Contains(ni) && ni.Length >= (int)(na.Length * 0.70)) return true;
             if (ni.Contains(na)) return true;
+            // 允許 1-2 字誤差
+            int fuzzy = na.Length <= 5 ? 1 : 2;
+            if (LevenshteinDistance(ni, na) <= fuzzy) return true;
             return false;
+        }
+
+        // 接歌詞：答案很接近但不完全對（差 3-4 字）
+        public async Task<bool> IsCloseLineAsync(ulong channelId, string input)
+        {
+            var state = await GetCompleteStateAsync(channelId);
+            if (state == null) return false;
+            static string Norm(string s) =>
+                NormalizeChinese(Regex.Replace(
+                    s.Trim().Normalize(System.Text.NormalizationForm.FormKC).ToLowerInvariant(),
+                    @"[\s\p{P}　，。！？、…·•・ー～♪『』「」【】《》〈〉♩]+", ""));
+            var ni = Norm(input);
+            var na = Norm(state.AnswerLine);
+            if (ni.Length < 1 || na.Length < 1) return false;
+            if (IsLineMatch(input, state.AnswerLine)) return false; // 已算對，不用 🔥
+            int closeThreshold = na.Length <= 5 ? 2 : (na.Length <= 10 ? 3 : 4);
+            return LevenshteinDistance(ni, na) <= closeThreshold;
         }
 
         // ── 計時器 ───────────────────────────────────────────────────
@@ -1574,6 +1594,7 @@ namespace MusicBot2.Service
                 var candidates = allCandidates.Take(8).ToList();
 
                 // 依語言排序：jpop/mandarin 優先選含 CJK 字符的歌詞，english 優先選無 CJK
+                // 同時：有 CJK 的 candidate 優先選繁體（非簡體）
                 bool preferCjk = lang == "jpop" || lang == "mandarin";
                 bool preferLatin = lang == "english";
                 candidates = candidates
@@ -1581,9 +1602,13 @@ namespace MusicBot2.Service
                     {
                         var text = r["plainLyrics"]?.ToString() ?? r["syncedLyrics"]?.ToString() ?? "";
                         bool hasCjk = text.Any(c => c >= 0x3040 && c <= 0x9FFF);
-                        if (preferCjk) return hasCjk ? 1 : 0;
-                        if (preferLatin) return hasCjk ? 0 : 1;
-                        return 0;
+                        bool isSimp = IsSimplifiedChinese(text);
+                        int score = 0;
+                        if (preferCjk) score += hasCjk ? 2 : 0;
+                        else if (preferLatin) score += hasCjk ? 0 : 2;
+                        // 有 CJK 且是繁體/日文，bonus +1；是簡體則 -1
+                        if (hasCjk) score += isSimp ? -1 : 1;
+                        return score;
                     })
                     .ToList();
 
@@ -1612,6 +1637,36 @@ namespace MusicBot2.Service
             if (nonSpace.Count == 0) return false;
             int cjk = nonSpace.Count(c => c >= 0x3040 && c <= 0x9FFF);
             return (double)cjk / nonSpace.Count >= 0.10;
+        }
+
+        // 明確的「簡體專用字」集合（這些字在繁體中文、日文中不使用）
+        private static readonly HashSet<char> SimplifiedOnlyChars = new(new[]
+        {
+            '这','们','么','说','来','还','让','过','对','给',
+            '时','实','国','现','东','话','变','结','节','长',
+            '传','续','总','单','声','谁','远','语','红','头',
+            '间','样','边','动','梦','难','终','离','爱','乐',
+            '发','见','连','带','关','两','词','树','觉','门',
+            '问','随','断','该','错','热','欢','钟','镜','队',
+            '纯','电','买','将','联','坏','坚','练','扰','惯',
+            '运','阶','较','张','脸','继','达','际','极',
+        });
+
+        // 若文字中簡體專用字佔 CJK 字符的比例 >= 1.5% 則判定為簡體中文
+        private static bool IsSimplifiedChinese(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            int cjkCount = 0, simpCount = 0;
+            foreach (var c in text)
+            {
+                if (c >= 0x4E00 && c <= 0x9FFF) // 漢字範圍
+                {
+                    cjkCount++;
+                    if (SimplifiedOnlyChars.Contains(c)) simpCount++;
+                }
+            }
+            if (cjkCount < 10) return false; // 漢字太少，不判定
+            return (double)simpCount / cjkCount >= 0.015;
         }
 
         // ── Embed ────────────────────────────────────────────────────
@@ -1806,7 +1861,6 @@ namespace MusicBot2.Service
             var ni = Norm(input);
             if (ni.Length < 1) return false;
 
-            // 主標題 + " - " 前的基底標題都接受（防止 CleanTitle 沒清乾淨的情況）
             var titlesToCheck = new List<string> { title };
             if (title.Contains(" - "))
                 titlesToCheck.Add(title[..title.IndexOf(" - ")]);
@@ -1815,8 +1869,47 @@ namespace MusicBot2.Service
             {
                 var nt = Norm(t);
                 if (nt.Length == 0) return false;
-                return ni.Contains(nt) || (nt.Contains(ni) && ni.Length >= Math.Max(2, nt.Length / 2));
+                if (ni.Contains(nt) || (nt.Contains(ni) && ni.Length >= Math.Max(2, nt.Length / 2)))
+                    return true;
+                // 允許 1-2 字誤差
+                int fuzzy = nt.Length <= 4 ? 1 : 2;
+                return LevenshteinDistance(ni, nt) <= fuzzy;
             });
+        }
+
+        // 猜歌名：答案很接近但不完全對（差 3-4 字）
+        public bool IsCloseAnswer(ulong channelId, string input)
+        {
+            if (!_activeGames.TryGetValue(channelId, out var state) || !state.IsActive) return false;
+            if (IsCorrectAnswer(input, state.Title)) return false; // 已算對
+            static string Norm(string s) =>
+                Regex.Replace(NormalizeChinese(s.ToLowerInvariant()),
+                    @"[\s\p{P}　，。！？、…·•・ー～『』「」【】《》〈〉]+", "");
+            var ni = Norm(input);
+            var titlesToCheck = new List<string> { state.Title };
+            if (state.Title.Contains(" - "))
+                titlesToCheck.Add(state.Title[..state.Title.IndexOf(" - ")]);
+            return titlesToCheck.Any(t =>
+            {
+                var nt = Norm(t);
+                if (nt.Length == 0) return false;
+                int closeThreshold = nt.Length <= 4 ? 2 : (nt.Length <= 8 ? 3 : 4);
+                return LevenshteinDistance(ni, nt) <= closeThreshold;
+            });
+        }
+
+        private static int LevenshteinDistance(string a, string b)
+        {
+            if (a.Length == 0) return b.Length;
+            if (b.Length == 0) return a.Length;
+            var d = new int[a.Length + 1, b.Length + 1];
+            for (int i = 0; i <= a.Length; i++) d[i, 0] = i;
+            for (int j = 0; j <= b.Length; j++) d[0, j] = j;
+            for (int i = 1; i <= a.Length; i++)
+                for (int j = 1; j <= b.Length; j++)
+                    d[i, j] = a[i - 1] == b[j - 1] ? d[i - 1, j - 1]
+                        : 1 + Math.Min(d[i - 1, j], Math.Min(d[i, j - 1], d[i - 1, j - 1]));
+            return d[a.Length, b.Length];
         }
     }
 
