@@ -972,6 +972,12 @@ namespace MusicBot2.Service
             // 括號類雜訊（官方、MV、HD、歌詞版 等）
             cleaned = Regex.Replace(cleaned, @"[\(\[（【〔](?:Official|MV|M/V|PV|Lyric|Audio|Live|Full\s*Ver\.?|Short\s*Ver\.?|Music\s*Video|Lyrics?|高畫質|高清|HD|HQ|4K|Full\s*HD|完整版|歌[詞词][版]?)[^\)\]）】〕]*[\)\]）】〕]", "", RegexOptions.IgnoreCase).Trim();
 
+            // 中文版本標籤：(華納官方中字版) (官方中字版) (中文字幕) (中日歌詞) 等
+            cleaned = Regex.Replace(cleaned, @"[\(\（][^(（)）]*(?:官方中字|中字版|中文字幕|中日歌詞|字幕版)[^)）]*[\)\）]", "", RegexOptions.IgnoreCase).Trim();
+
+            // [CJK text] 括號（如 [愛繆]、[MAD/AMV]）：去掉含 CJK 或已知標籤的方括號
+            cleaned = Regex.Replace(cleaned, @"\[[^\[\]]*(?:[\u3000-\u9FFF\u3040-\u30FF]|MAD|AMV)[^\[\]]*\]", "", RegexOptions.IgnoreCase).Trim();
+
             // 結尾雜訊（依順序，從最長到最短）
             var suffixPatterns = new[]
             {
@@ -991,6 +997,9 @@ namespace MusicBot2.Service
                 @"\s*[\(\（]\s*\d{4}\s*[\)\）]\s*$",          // (2023)
                 @"\s*\d{4}年\s*$",
                 @"\s*(?:台視|三立|華視|東森|衛視|中視|民視|TVBS|三立華劇|緯來|GTV).*$",
+                @"\s*,\s*[A-Za-z][A-Za-z\s]{1,30}$",          // , Kenshi Yonezu (結尾逗號英文名)
+                @"\s*[\(\（]原唱[：:]?\s*[^\)）]+[\)\）]\s*$",   // (原唱: 李聖傑)
+                @"\s*[\(\（]Cover[：:\s]?[^\)）]+[\)\）]\s*$",   // (Cover: X)
             };
             foreach (var p in suffixPatterns)
                 cleaned = Regex.Replace(cleaned, p, "", RegexOptions.IgnoreCase).Trim();
@@ -1001,6 +1010,10 @@ namespace MusicBot2.Service
             // 拆分後若某段是純雜訊（歌詞、HD 等），視為找不到分隔符
             static bool IsNoisyToken(string s) =>
                 Regex.IsMatch(s, @"^(?:歌[詞词][版]?|歌[词]版|HD|HQ|MV|M/V|PV|Official|Audio|Lyric|Lyrics|歌)$", RegexOptions.IgnoreCase);
+
+            // 清掉 split 後片段尾端多餘的 / - 等符號
+            static string TrimSplitPart(string s) =>
+                s.Trim().TrimEnd('/', '\\', '-', '–', '—', '.', ' ', '　').Trim();
 
             // 嘗試 Artist「Title」 或 Artist『Title』
             var bracketMatch = Regex.Match(cleaned, @"^(.+?)\s*[「『](.*?)[」』]");
@@ -1234,8 +1247,9 @@ namespace MusicBot2.Service
         private static bool IsLineMatch(string input, string answer)
         {
             static string Norm(string s) =>
-                NormalizeChinese(Regex.Replace(s.Trim().ToLowerInvariant(),
-                    @"[\s\p{P}　，。！？、…·•・ー～♪『』「」【】《》〈〉]+", ""));
+                NormalizeChinese(Regex.Replace(
+                    s.Trim().Normalize(System.Text.NormalizationForm.FormKC).ToLowerInvariant(),
+                    @"[\s\p{P}　，。！？、…·•・ー～♪『』「」【】《》〈〉♩]+", ""));
             var ni = Norm(input);
             var na = Norm(answer);
             if (ni.Length < 1 || na.Length < 1) return false;
@@ -1479,9 +1493,9 @@ namespace MusicBot2.Service
 
         private static string ExtractCjkPart(string s)
         {
-            var parts = s.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                         .Where(p => p.Any(c => (c >= '\u3000' && c <= '\u9FFF') || (c >= '\u3040' && c <= '\u30FF')));
-            return string.Join(" ", parts).Trim();
+            // 只取純 CJK 字符片段，避免把 (MyGO!!!!! 等 ASCII 帶進去
+            var matches = Regex.Matches(s, @"[\u3000-\u9FFF\u3040-\u30FF\uF900-\uFAFF]+");
+            return string.Join(" ", matches.Select(m => m.Value)).Trim();
         }
 
         private async Task<(string lyrics, string canonTitle)> FetchLyricsAsync(string artist, string title, string lang = "")
@@ -1741,8 +1755,10 @@ namespace MusicBot2.Service
         }
 
         // 簡體→繁體常用字對照（用於答題比對，讓玩家輸入兩種都能算對）
+        // 簡→繁，同時處理常見同義異體字（你/妳、他/她 等）
         private static readonly (char s, char t)[] S2T =
         {
+            // 原有字組
             ('双','雙'),('爱','愛'),('来','來'),('过','過'),('给','給'),('时','時'),
             ('长','長'),('东','東'),('离','離'),('忆','憶'),('乐','樂'),('语','語'),
             ('号','號'),('场','場'),('万','萬'),('儿','兒'),('实','實'),('话','話'),
@@ -1751,7 +1767,27 @@ namespace MusicBot2.Service
             ('阳','陽'),('风','風'),('丽','麗'),('华','華'),('让','讓'),('这','這'),
             ('们','們'),('么','麼'),('为','為'),('说','說'),('从','從'),('红','紅'),
             ('绿','綠'),('蓝','藍'),('头','頭'),('里','裡'),('间','間'),('样','樣'),
-            ('边','邊'),('动','動'),('梦','夢'),('难','難'),('哭','哭'),('终','終'),
+            ('边','邊'),('动','動'),('梦','夢'),('难','難'),('终','終'),
+            // 補充高頻歌詞字
+            ('对','對'),('国','國'),('发','發'),('妈','媽'),('爷','爺'),('见','見'),
+            ('买','買'),('连','連'),('带','帶'),('关','關'),('现','現'),('两','兩'),
+            ('电','電'),('词','詞'),('树','樹'),('觉','覺'),('尽','盡'),('类','類'),
+            ('门','門'),('问','問'),('开','開'),('问','問'),('晒','曬'),('风','風'),
+            ('随','隨'),('断','斷'),('该','該'),('误','誤'),('试','試'),('错','錯'),
+            ('赶','趕'),('尝','嘗'),('温','溫'),('泪','淚'),('痴','痴'),('扑','撲'),
+            ('隐','隱'),('显','顯'),('岁','歲'),('尽','盡'),('尝','嘗'),('杂','雜'),
+            ('摆','擺'),('弃','棄'),('宝','寶'),('纪','紀'),('细','細'),('丝','絲'),
+            ('张','張'),('脸','臉'),('继','繼'),('达','達'),('际','際'),('极','極'),
+            ('赤','赤'),('热','熱'),('虽','雖'),('荣','榮'),('优','優'),('尽','盡'),
+            ('将','將'),('刚','剛'),('运','運'),('阶','階'),('联','聯'),('较','較'),
+            ('练','練'),('痛','痛'),('惯','慣'),('欢','歡'),('扰','擾'),('坏','壞'),
+            ('坚','堅'),('钟','鐘'),('钱','錢'),('银','銀'),('锁','鎖'),('锋','鋒'),
+            ('镜','鏡'),('队','隊'),('纯','純'),('细','細'),('结','結'),('绕','繞'),
+            ('错','錯'),('丢','丟'),('宽','寬'),('径','徑'),('触','觸'),
+            // 同義異體字（你/妳、他/她 等）— 統一成常用形
+            ('妳','你'),('您','你'),
+            ('她','他'),('牠','他'),('祂','他'),
+            ('妳','你'),
         };
 
         private static string NormalizeChinese(string s)
